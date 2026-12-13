@@ -20,8 +20,11 @@
 	  that is applied on the first frame after release, capped by maxJumpSpeed.
 	  Delaying it to release stops gravity and old velocity from pushing the
 	  body around while a hand is still braced.
-	- A head sphere cast prevents the body movement from pushing the head
-	  through geometry.
+	- A head sphere cast keeps the rendered camera out of geometry. Root
+	  corrections are measured from the current physical head position, so
+	  leaning into a wall is blocked at the wall instead of pushing the body
+	  into it. A ceiling clamp suppresses the floor probe for that frame, so
+	  it cannot lift the camera back into the ceiling.
 	- A hand that is pulled too far from its follower is unstuck if the line
 	  back to the head is clear.
 	- Surfaces can set a "GorillaSlip" attribute (0..1) to change how much a
@@ -412,6 +415,7 @@ function GorillaTagMovement.new(menu, options)
 	self._wasLeftTouching = false
 	self._wasRightTouching = false
 	self._hasTracking = false
+	self._headBlockedAbove = false
 	self._lastLaunchSpeed = 0
 
 	self._folder = Instance.new("Folder")
@@ -737,6 +741,7 @@ function GorillaTagMovement:_resetTracking()
 	self._rightTouching = false
 	self._wasLeftTouching = false
 	self._wasRightTouching = false
+	self._headBlockedAbove = false
 	self._averageVelocity = Vector3.zero
 	self._pendingLaunch = nil
 	self._velocityHistory = table.create(self._velocityHistorySize, Vector3.zero)
@@ -1131,7 +1136,9 @@ end
 -- (it never catches on walls). Games that add a torso hitbox still get this
 -- probe, so the hitbox is free to sit at torso height.
 function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
-	if not self._groundSupport or dt <= 0 then
+	-- A downward head clamp against a ceiling is authoritative for this frame.
+	-- The floor probe must not push the root back up and undo it.
+	if not self._groundSupport or dt <= 0 or self._headBlockedAbove then
 		return
 	end
 
@@ -1292,10 +1299,16 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 		bodyMovement = leftFirst + rightFirst
 	end
 
-	-- Keep the head out of geometry. If the head would move into a surface,
-	-- clamp the body movement to the head's safe movement.
+	-- Keep the head out of geometry. The cast starts at the previous safe head
+	-- position and includes both the physical head delta and the hand-driven
+	-- body delta. When it hits, the root is moved so the rendered head lands
+	-- at the clamped point: headFinal - headPosition, not headFinal minus the
+	-- previous head. The latter would subtract the player's physical lean and
+	-- push the body further into the wall instead of holding the camera at the
+	-- surface.
+	self._headBlockedAbove = false
 	local headMovement = headPosition - self._lastHead + bodyMovement
-	local headHit, headFinal = self:_iterativeCollisionSphereCast(
+	local headHit, headFinal, headResult = self:_iterativeCollisionSphereCast(
 		self._lastHead,
 		self._headRadius,
 		headMovement,
@@ -1303,7 +1316,7 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 		false
 	)
 	if headHit then
-		bodyMovement = headFinal - self._lastHead
+		bodyMovement = headFinal - headPosition
 
 		-- Last-resort anti-clip ray from the previous head position.
 		local check = headPosition - self._lastHead + bodyMovement
@@ -1316,7 +1329,15 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 			if ray then
 				-- Keep the head exactly where it was, like Player.cs.
 				bodyMovement = self._lastHead - headPosition
+				headResult = ray
 			end
+		end
+
+		-- If the clamp came from a ceiling, skip the floor probe for this
+		-- frame. Otherwise ground support can lift the root back up and undo
+		-- the head clamp, making the camera jitter against low ceilings.
+		if headResult and headResult.Normal.Y < -0.5 then
+			self._headBlockedAbove = true
 		end
 	end
 

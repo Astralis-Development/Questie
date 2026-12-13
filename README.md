@@ -321,9 +321,12 @@ While enabled in VR:
 - A downward ground probe keeps the collisionless body standing on floors and
   lets it land after a launch. It ignores vertical surfaces, and it restores
   the body's original collisions when movement stops.
-- A head sphere cast prevents the body movement from pushing the head through
-  geometry. A hand pulled too far from its contact point is unstuck when the
-  path back to the head is clear.
+- A head sphere cast keeps the rendered camera out of geometry. When it hits,
+  the root moves so the camera lands at the clamped point, so physically
+  leaning into a wall stops at the wall instead of pushing the body through
+  it. Ceiling clamps skip the ground probe for that frame, so it cannot lift
+  the camera back into the ceiling. A hand pulled too far from its contact
+  point is unstuck when the path back to the head is clear.
 - Walking, jumping and auto-rotation are disabled with `PlatformStand`, so the
   hands are the movement method. The ground probe supplies the standing and
   landing support the body collider would normally provide.
