@@ -313,13 +313,10 @@ element type, the world helpers and `GetInputs()`. It also draws a small demo
 scene near the default spawn. The menu itself only appears in VR, but the world
 helpers are visible in Studio for inspection.
 
-Build the place and open it in Studio:
-
-```bash
-rojo build -o "VR Gtag Menu.rbxlx"
+Use this loadstring to execute the demo.
+```luau
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/client/init.client.lua"))()
 ```
-
-Then start VR and press Play.
 
 ## Notes
 

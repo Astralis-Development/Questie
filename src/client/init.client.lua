@@ -13,7 +13,7 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local Questie = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Questie"))
+local Questie = loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/shared/Questie.lua"))()
 
 local ACCENT = Color3.fromRGB(0, 230, 150)
 local DEMO_CENTER = Vector3.new(0, 5, -10)
