@@ -175,8 +175,8 @@ local demoAlive = true
 
 local gorillaMovement = GorillaTagMovement.new(Menu, {
 	ShowRemoteHands = true,
-	-- GroundSupport = false,
-	TorsoHitboxSize = Vector3.new(1.3, 0.9, 1.3),
+	GroundSupport = false,
+	TorsoHitboxSize = Vector3.new(0.2, 0.9, 0.2),
 })
 
 Settings:AddToggle({
