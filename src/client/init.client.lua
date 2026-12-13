@@ -175,6 +175,8 @@ local demoAlive = true
 
 local gorillaMovement = GorillaTagMovement.new(Menu, {
 	ShowRemoteHands = true,
+	-- Uncomment to give the body a physical hitbox. Number = cube side.
+	-- TorsoHitboxSize = Vector3.new(2, 2, 1),
 })
 
 Settings:AddToggle({

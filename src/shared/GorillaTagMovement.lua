@@ -25,8 +25,11 @@
 	- Surfaces can set a "GorillaSlip" attribute (0..1) to change how much a
 	  braced hand slides. The default is 0.03 when both hands are touching and
 	  0.001 for a single hand.
-	- The HumanoidRootPart collider is disabled while movement is active and
-	  its previous CanCollide value is restored when movement stops.
+	- While movement is active, every character body part is made collisionless.
+	  Only the hand and head sphere casts collide with world geometry. A small
+	  downward ground probe keeps the collisionless body standing on floors.
+	- Set TorsoHitboxSize to add an invisible, welded torso collider for body
+	  collisions with walls, ceilings and props. It is off by default.
 
 	Unity units are metres. Roblox uses studs, so the port exposes a Scale
 	option (default 3 studs per metre) that converts the original constants.
@@ -187,6 +190,43 @@ local function optionNumber(options, name, default, minimum, maximum)
 	return value
 end
 
+-- TorsoHitboxSize accepts a single number (cube side) or a Vector3. Anything
+-- else, including nil/false, disables the hitbox.
+local function parseTorsoHitboxSize(value)
+	if value == nil or value == false then
+		return nil
+	end
+
+	local function clampAxis(axis)
+		axis = tonumber(axis)
+		if not axis or axis ~= axis then
+			return nil
+		end
+		return math.clamp(math.abs(axis), 0.1, 16)
+	end
+
+	if typeof(value) == "number" then
+		local side = clampAxis(value)
+		if not side then
+			return nil
+		end
+		return Vector3.new(side, side, side)
+	end
+
+	if typeof(value) == "Vector3" then
+		local x = clampAxis(value.X)
+		local y = clampAxis(value.Y)
+		local z = clampAxis(value.Z)
+		if not x or not y or not z then
+			return nil
+		end
+		return Vector3.new(x, y, z)
+	end
+
+	warn("[Questie] TorsoHitboxSize must be a number or Vector3; ignoring it")
+	return nil
+end
+
 local function projectOnPlane(vector, normal)
 	return vector - normal * vector:Dot(normal)
 end
@@ -322,8 +362,12 @@ function GorillaTagMovement.new(menu, options)
 	)
 	self._orientBody = options.OrientBody ~= false
 	self._disableRootCollision = options.DisableRootCollision ~= false
-	self._collisionRoot = nil
-	self._savedRootCanCollide = nil
+	self._groundSupport = options.GroundSupport ~= false
+	self._torsoHitboxSize = parseTorsoHitboxSize(options.TorsoHitboxSize)
+	self._torsoHitbox = nil
+	self._torsoHitboxWeld = nil
+	self._bodyCollisionCharacter = nil
+	self._savedBodyCollisions = {}
 	self._maxHandTravel = math.max(2, self._maxArmLength * 1.5)
 	self._maxTeleportDistance = math.max(20, self._maxArmLength * 6)
 
@@ -426,6 +470,12 @@ function GorillaTagMovement:GetBall(hand)
 	return nil
 end
 
+-- Returns the optional physical torso hitbox, or nil when TorsoHitboxSize was
+-- not set. Game code can connect to its Touched event for tagging/hit logic.
+function GorillaTagMovement:GetTorsoHitbox()
+	return self._torsoHitbox
+end
+
 -- Returns a small snapshot for debugging or for game code that wants to react
 -- to hand contact.
 function GorillaTagMovement:GetState()
@@ -461,24 +511,119 @@ function GorillaTagMovement:Destroy()
 	self._remoteBalls = {}
 end
 
--- Humanoid state -----------------------------------------------------------
+-- Collision ownership ------------------------------------------------------
 
--- The original moves a Rigidbody directly. Roblox characters are driven by a
--- Humanoid, so the Humanoid is put into PlatformStand while this module owns
--- the root part. Walking, jumping and auto-rotation are disabled and restored
--- when movement is switched off.
-function GorillaTagMovement:_restoreRootCollision()
-	local root = self._collisionRoot
-	local saved = self._savedRootCanCollide
-	self._collisionRoot = nil
-	self._savedRootCanCollide = nil
-	if root and root.Parent and saved ~= nil then
-		root.CanCollide = saved
+function GorillaTagMovement:_removeTorsoHitbox()
+	local hitbox = self._torsoHitbox
+	local weld = self._torsoHitboxWeld
+	self._torsoHitbox = nil
+	self._torsoHitboxWeld = nil
+	if weld then
+		weld:Destroy()
+	end
+	if hitbox then
+		hitbox:Destroy()
+	end
+end
+
+function GorillaTagMovement:_createTorsoHitbox(character, root)
+	local size = self._torsoHitboxSize
+	if not size or not character or not root then
+		return
+	end
+
+	-- The character can respawn while movement is still enabled.
+	if self._torsoHitbox then
+		if self._torsoHitbox.Parent ~= character then
+			self:_removeTorsoHitbox()
+		end
+	end
+
+	if not self._torsoHitbox then
+		local hitbox = Instance.new("Part")
+		hitbox.Name = "QuestieTorsoHitbox"
+		hitbox.Shape = Enum.PartType.Block
+		hitbox.Size = size
+		hitbox.CFrame = root.CFrame
+		hitbox.Anchored = false
+		hitbox.CanCollide = true
+		hitbox.CanQuery = false
+		hitbox.CanTouch = true
+		hitbox.CastShadow = false
+		hitbox.Massless = true
+		hitbox.Locked = true
+		hitbox.Transparency = 1
+		hitbox.TopSurface = Enum.SurfaceType.Smooth
+		hitbox.BottomSurface = Enum.SurfaceType.Smooth
+		hitbox.LeftSurface = Enum.SurfaceType.Smooth
+		hitbox.RightSurface = Enum.SurfaceType.Smooth
+		hitbox.FrontSurface = Enum.SurfaceType.Smooth
+		hitbox.BackSurface = Enum.SurfaceType.Smooth
+		hitbox.Parent = character
+
+		local weld = Instance.new("WeldConstraint")
+		weld.Name = "QuestieTorsoHitboxWeld"
+		weld.Part0 = hitbox
+		weld.Part1 = root
+		weld.Parent = hitbox
+
+		self._torsoHitbox = hitbox
+		self._torsoHitboxWeld = weld
+	end
+
+	self._torsoHitbox.Size = size
+	self._torsoHitbox.CFrame = root.CFrame
+end
+
+function GorillaTagMovement:_restoreBodyCollisions()
+	for part, canCollide in pairs(self._savedBodyCollisions) do
+		if part.Parent and part.CanCollide ~= canCollide then
+			part.CanCollide = canCollide
+		end
+	end
+	self._savedBodyCollisions = {}
+	self._bodyCollisionCharacter = nil
+end
+
+function GorillaTagMovement:_disableBodyCollisions(character, root)
+	if not character then
+		-- The real update path always has a character. Keep the behaviour
+		-- sensible for callers that only pass a root part.
+		if self._disableRootCollision and root then
+			root.CanCollide = false
+		end
+		return
+	end
+
+	if self._bodyCollisionCharacter ~= character then
+		self:_restoreBodyCollisions()
+		self._bodyCollisionCharacter = character
+	end
+
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") and part ~= self._torsoHitbox then
+			if self._savedBodyCollisions[part] == nil then
+				self._savedBodyCollisions[part] = part.CanCollide
+			end
+			if part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end
+
+	-- DisableRootCollision=false is retained as an opt-out for games that
+	-- deliberately want the root to keep colliding. The default is off.
+	if not self._disableRootCollision and root then
+		local saved = self._savedBodyCollisions[root]
+		if saved then
+			root.CanCollide = true
+		end
 	end
 end
 
 function GorillaTagMovement:_restoreHumanoidState()
-	self:_restoreRootCollision()
+	self:_removeTorsoHitbox()
+	self:_restoreBodyCollisions()
 
 	local humanoid = self._suppressedHumanoid
 	local saved = self._savedHumanoidState
@@ -493,7 +638,7 @@ function GorillaTagMovement:_restoreHumanoidState()
 	end
 end
 
-function GorillaTagMovement:_suppressHumanoid(humanoid, root)
+function GorillaTagMovement:_suppressHumanoid(humanoid, root, character)
 	if self._suppressedHumanoid ~= humanoid then
 		self:_restoreHumanoidState()
 		self._suppressedHumanoid = humanoid
@@ -511,17 +656,13 @@ function GorillaTagMovement:_suppressHumanoid(humanoid, root)
 	humanoid.AutoRotate = false
 	humanoid.PlatformStand = true
 
-	-- The root collider would otherwise fight the hand-driven movement and
-	-- catch on ledges the hands are sliding over. Player.cs moves a Rigidbody
-	-- with its own capsule, so the Roblox root is taken out of collision here.
-	if self._disableRootCollision and root then
-		if self._collisionRoot ~= root then
-			self:_restoreRootCollision()
-			self._collisionRoot = root
-			self._savedRootCanCollide = root.CanCollide
-		end
-		root.CanCollide = false
-	end
+	-- Player.cs moves a Rigidbody with its own capsule. Roblox characters have
+	-- several collidable body parts, so they are all removed from the world
+	-- while this module owns the root. Hand and head sphere casts below are
+	-- the only movement collisions. An optional torso hitbox adds body
+	-- collision back when a game wants it.
+	self:_createTorsoHitbox(character, root)
+	self:_disableBodyCollisions(character, root)
 end
 
 function GorillaTagMovement:_resetTracking()
@@ -920,6 +1061,53 @@ function GorillaTagMovement:_moveRoot(root, movement, headCFrame)
 	root.CFrame = root.CFrame + movement
 end
 
+-- With every body part collisionless, nothing would stop gravity from pulling
+-- the character through the floor. This probe keeps the root at the same
+-- height the Humanoid would normally stand at, but only for walkable surfaces
+-- (it never catches on walls). Games that add a torso hitbox still get this
+-- probe, so the hitbox is free to sit at torso height.
+function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
+	if not self._groundSupport or dt <= 0 then
+		return
+	end
+
+	local velocity = root.AssemblyLinearVelocity
+	if velocity.Y > 1e-4 then
+		return
+	end
+
+	local hipHeight = tonumber(humanoid.HipHeight) or 0
+	local supportHeight = root.Size.Y * 0.5 + math.max(0, hipHeight)
+	local nextY = root.Position.Y + velocity.Y * dt
+	local drop = math.max(0, root.Position.Y - nextY)
+	local reach = supportHeight + drop + 0.5
+	if reach <= 0 then
+		return
+	end
+
+	local hit = Workspace:Raycast(
+		root.Position,
+		Vector3.new(0, -reach, 0),
+		self._rayParams
+	)
+	if not hit or hit.Normal.Y < 0.5 then
+		return
+	end
+
+	local targetY = hit.Position.Y + supportHeight
+	if nextY > targetY + 0.05 then
+		return
+	end
+
+	local offset = targetY - root.Position.Y
+	if math.abs(offset) > 1e-4 then
+		root.CFrame = root.CFrame + Vector3.new(0, offset, 0)
+	end
+	if velocity.Y < 0 then
+		root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+	end
+end
+
 function GorillaTagMovement:_storeVelocities(root, dt)
 	if not self._lastRootPosition then
 		self._lastRootPosition = root.Position
@@ -1219,16 +1407,18 @@ function GorillaTagMovement:_update(dt)
 	end
 	dt = math.clamp(dt, 1 / 240, 0.1)
 
-	self:_suppressHumanoid(humanoid, root)
+	self:_suppressHumanoid(humanoid, root, character)
 	self._rayParams.FilterDescendantsInstances = { character, self._folder }
 
 	local headPosition, leftPosition, rightPosition, headCFrame = self:_trackedPositions(snapshot)
 	if not headPosition then
 		self:_resetTracking()
+		self:_applyGroundSupport(humanoid, root, dt)
 		return
 	end
 
 	self:_step(headPosition, leftPosition, rightPosition, headCFrame, root, dt)
+	self:_applyGroundSupport(humanoid, root, dt)
 end
 
 return GorillaTagMovement
