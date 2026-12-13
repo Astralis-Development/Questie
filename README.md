@@ -28,7 +28,7 @@ The library is a single self-contained Luau file:
 ### `loadstring`
 
 ```lua
-local Lib = loadstring(game:HttpGet("URL_TO_QUESTIE"))()
+local Lib = loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/shared/Questie.lua"))()
 ```
 
 `loadstring` is not available in standard Roblox LocalScripts. Use it from an
@@ -54,7 +54,7 @@ local Questie = require(game:GetService("ReplicatedStorage").Shared.Questie)
 ## Quick start
 
 ```lua
-local Lib = loadstring(game:HttpGet("URL_TO_QUESTIE"))()
+local Lib = loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/shared/Questie.lua"))()
 
 local Menu = Lib.new({
 	Title = "Questie",
