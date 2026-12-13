@@ -96,11 +96,13 @@ local GORILLA = {
 	SingleHandSlideFactor = 0.001,
 	Precision = 0.995,
 	HandGravity = 9.8,
+	BodyGravity = 9.8,
 }
 
 local DEFAULTS = {
 	Scale = 3,
 	BallSize = 0.3,
+	GroundFriction = 6,
 }
 
 local SLIP_ATTRIBUTES = { "GorillaSlip", "SlipPercentage", "GorillaTagSlip" }
@@ -362,6 +364,24 @@ function GorillaTagMovement.new(menu, options)
 		0,
 		1000
 	)
+	-- Roblox's default gravity (196.2) is far stronger than Gorilla Tag's at
+	-- this scale, so the character gets its own gravity while movement is on.
+	self._bodyGravity = optionNumber(
+		options,
+		"BodyGravity",
+		GORILLA.BodyGravity * scale,
+		0,
+		1000
+	)
+	self._groundFriction = optionNumber(
+		options,
+		"GroundFriction",
+		DEFAULTS.GroundFriction,
+		0,
+		100
+	)
+	self._gravityForce = nil
+	self._gravityAttachment = nil
 	self._orientBody = options.OrientBody ~= false
 	self._disableRootCollision = options.DisableRootCollision ~= false
 	self._groundSupport = options.GroundSupport ~= false
@@ -624,7 +644,46 @@ function GorillaTagMovement:_disableBodyCollisions(character, root)
 	end
 end
 
+-- Cancels part of Roblox gravity with an upward force. While a hand is braced
+-- all of it is cancelled, so the body does not sag between frames.
+function GorillaTagMovement:_updateGravity(root)
+	local force = self._gravityForce
+	if not force or force.Parent ~= root then
+		self:_removeGravityForce()
+
+		local attachment = Instance.new("Attachment")
+		attachment.Name = "QuestieGravityAttachment"
+		attachment.Parent = root
+
+		force = Instance.new("VectorForce")
+		force.Name = "QuestieGravityForce"
+		force.Attachment0 = attachment
+		force.RelativeTo = Enum.ActuatorRelativeTo.World
+		force.ApplyAtCenterOfMass = true
+		force.Parent = root
+
+		self._gravityAttachment = attachment
+		self._gravityForce = force
+	end
+
+	local touching = self._leftTouching or self._rightTouching
+	local gravity = touching and 0 or self._bodyGravity
+	force.Force = Vector3.new(0, root.AssemblyMass * (Workspace.Gravity - gravity), 0)
+end
+
+function GorillaTagMovement:_removeGravityForce()
+	if self._gravityForce then
+		self._gravityForce:Destroy()
+		self._gravityForce = nil
+	end
+	if self._gravityAttachment then
+		self._gravityAttachment:Destroy()
+		self._gravityAttachment = nil
+	end
+end
+
 function GorillaTagMovement:_restoreHumanoidState()
+	self:_removeGravityForce()
 	self:_removeTorsoHitbox()
 	self:_restoreBodyCollisions()
 
@@ -1083,6 +1142,11 @@ function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
 
 	local hipHeight = tonumber(humanoid.HipHeight) or 0
 	local supportHeight = root.Size.Y * 0.5 + math.max(0, hipHeight)
+	-- R6 HipHeight does not include the legs.
+	if humanoid.RigType == Enum.HumanoidRigType.R6 then
+		local leg = humanoid.Parent and humanoid.Parent:FindFirstChild("Left Leg")
+		supportHeight = root.Size.Y * 0.5 + (leg and leg.Size.Y or 2) + hipHeight
+	end
 	local nextY = root.Position.Y + velocity.Y * dt
 	local drop = math.max(0, root.Position.Y - nextY)
 	local reach = supportHeight + drop + 0.5
@@ -1100,11 +1164,18 @@ function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
 	end
 
 	local targetY = hit.Position.Y + supportHeight
-	if nextY > targetY + 0.05 then
+	if nextY > targetY then
 		return
 	end
 
+	-- A braced hand owns the body. The probe may still lift it out of the
+	-- floor, but must never pull it back down, or slow pushes get undone.
+	local touching = self._leftTouching or self._rightTouching
 	local offset = targetY - root.Position.Y
+	if touching and offset <= 0 then
+		return
+	end
+
 	if math.abs(offset) > 1e-4 then
 		root.CFrame = root.CFrame + Vector3.new(0, offset, 0)
 		-- The support correction is not body movement. Keep it out of the
@@ -1113,9 +1184,11 @@ function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
 			self._lastRootPosition = root.Position
 		end
 	end
-	if velocity.Y < 0 then
-		root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
-	end
+	-- The body has no collisions, so it needs its own floor friction to stop
+	-- sliding after a jump.
+	local keep = math.exp(-self._groundFriction * dt)
+	root.AssemblyLinearVelocity =
+		Vector3.new(velocity.X * keep, math.max(0, velocity.Y), velocity.Z * keep)
 end
 
 function GorillaTagMovement:_storeVelocities(root, dt)
@@ -1443,11 +1516,13 @@ function GorillaTagMovement:_update(dt)
 	local headPosition, leftPosition, rightPosition, headCFrame = self:_trackedPositions(snapshot)
 	if not headPosition then
 		self:_resetTracking()
+		self:_updateGravity(root)
 		self:_applyGroundSupport(humanoid, root, dt)
 		return
 	end
 
 	self:_step(headPosition, leftPosition, rightPosition, headCFrame, root, dt)
+	self:_updateGravity(root)
 	self:_applyGroundSupport(humanoid, root, dt)
 end
 
