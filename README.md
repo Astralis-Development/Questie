@@ -6,7 +6,9 @@ pointer. It also provides world-space drawing helpers for tracers, boxes,
 wireframe boxes and billboard text.
 
 The library is a single self-contained Luau file:
-[`src/shared/Questie.lua`](src/shared/Questie.lua).
+[`src/shared/Questie.lua`](src/shared/Questie.lua). An optional client module
+for Gorilla Tag style hand locomotion lives separately in
+[`src/shared/GorillaTagMovement.lua`](src/shared/GorillaTagMovement.lua).
 
 ## Features
 
@@ -19,6 +21,8 @@ The library is a single self-contained Luau file:
 - World-space helpers: `Line`, `Box`, `Boxhandle` and `Text`.
 - Strict VR behavior: the menu stays hidden unless VR is active and the
   selected hand is tracked. No desktop menu is shown.
+- Optional Gorilla Tag style hand locomotion, ported from Another Axiom's
+  open-source locomotion, with white neon hand balls and remote hand markers.
 - Accent color can be a constant `Color3` or a callback that is refreshed
   periodically.
 - Client-side only.
@@ -38,7 +42,12 @@ executor that provides it, or use the Rojo setup below.
 
 The included `default.project.json` maps `src/shared` to
 `ReplicatedStorage.Shared` and `src/client` to a demo LocalScript in
-`StarterPlayerScripts`.
+`StarterPlayerScripts`. It also enables `VRService.AvatarGestures` and keeps
+`Workspace.AuthorityMode` at `Automatic`, so tracked VR head and hand movement
+can replicate without a server script.
+
+When the place is built, the demo uses the local modules directly. When it is
+executed as a loadstring, it falls back to fetching them from GitHub.
 
 ```bash
 rojo build -o "VR Gtag Menu.rbxlx"
@@ -250,6 +259,129 @@ Menu:Text(position, text, textSize, color, font?, alwaysOnTop?)
 Menu:Text(position, textSize, text, color, font?, alwaysOnTop?)
 ```
 
+### Gorilla Tag movement (optional)
+
+[`src/shared/GorillaTagMovement.lua`](src/shared/GorillaTagMovement.lua) is a
+separate client module that turns Questie's tracked hands into Gorilla Tag
+style locomotion. It is not required by the UI library.
+
+The movement core is a Luau port of Another Axiom's open-source
+[`GorillaLocomotion`](https://github.com/Another-Axiom/GorillaLocomotion)
+(`Player.cs` and `Surface.cs`, MIT licensed). The full license notice is in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+```lua
+local GorillaTagMovement = loadstring(game:HttpGet(
+	"https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/shared/GorillaTagMovement.lua"
+))()
+
+-- With Rojo: require(ReplicatedStorage.Shared.GorillaTagMovement)
+local movement = GorillaTagMovement.new(Menu, {
+	Scale = 3,
+	BallSize = 0.3,
+	ShowRemoteHands = true,
+})
+
+local Settings = Menu:AddCategory("Settings")
+Settings:AddToggle({
+	Label = "Gorilla Tag Movement",
+	Callback = function(value)
+		movement:SetEnabled(value)
+	end,
+})
+```
+
+While enabled in VR:
+
+- A white neon ball follows each controller.
+- Each hand has a follower position that sticks to world geometry. Sweeping a
+  hand across a surface moves the body by the difference between the tracked
+  hand and its contact point, so the body follows the hand directly.
+- If both hands are touching, their movement is averaged; with one hand, that
+  hand moves the body alone.
+- While a hand is touching, the character's velocity is cleared. When the hand
+  releases, the last eight frames of body velocity are averaged and converted
+  into a launch (multiplied by `JumpMultiplier` and capped by
+  `MaxJumpSpeed`). This is what produces flings and momentum chains.
+- A head sphere cast prevents the body movement from pushing the head through
+  geometry. A hand pulled too far from its contact point is unstuck when the
+  path back to the head is clear.
+- Walking, jumping and auto-rotation are disabled with `PlatformStand`, so the
+  hands are the movement method. Gravity and normal world collisions still
+  apply.
+- Surfaces can set a `GorillaSlip` attribute (`0..1`) to change how much a
+  braced hand slides. Two touching hands use `SlideFactor` (default `0.03`);
+  a single hand uses `SingleHandSlideFactor` (default `0.001`).
+
+`GorillaTagMovement.new(menu, options?)` accepts `Enabled`, `Scale`,
+`BallSize`, `ShowRemoteHands` (default `true`), `OrientBody` (default `true`)
+and these tuning values:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `VelocityHistorySize` | `8` | Frames in the release-velocity average. |
+| `MaxArmLength` | `1.5 * Scale` | Maximum head-to-hand distance in studs. |
+| `UnstickDistance` | `1 * Scale` | How far a hand can pull before it unsticks. |
+| `VelocityLimit` | `0.4 * Scale` | Minimum average speed that produces a launch. |
+| `MaxJumpSpeed` | `6.5 * Scale` | Launch speed cap in studs/second. |
+| `JumpMultiplier` | `1.1` | Launch multiplier. |
+| `HandRadius` | `0.05 * Scale` | Hand collision sphere radius. |
+| `HeadRadius` | `0.15 * Scale` | Head collision sphere radius. |
+| `SlideFactor` | `0.03` | Slip for two braced hands. |
+| `SingleHandSlideFactor` | `0.001` | Slip for one hand. |
+| `Precision` | `0.995` | Sphere-cast precision. |
+| `HandGravity` | `9.8 * Scale` | Downward tracking compensation for the hand sweep. |
+| `MaxSpeed` | `MaxJumpSpeed` | Legacy alias for `MaxJumpSpeed`. |
+
+`Scale` is the number of Roblox studs per Gorilla Tag metre. The defaults are
+the values from the original `Gorilla Rig` prefab, converted at `3` studs per
+metre. Any converted value can be overridden directly in studs. `PushStrength`
+is no longer used; movement is driven by hand contact and velocity history
+instead of impulses.
+
+The module also exposes `SetEnabled(boolean)`, `IsEnabled()`,
+`SetRemoteHandsEnabled(boolean)`, `AreRemoteHandsEnabled()`,
+`GetBall("Left" | "Right")`, `GetState()` and `Destroy()`. `GetState()` returns
+the current touching flags, average velocity and last launch speed for
+debugging or gameplay reactions.
+
+#### Multiplayer visibility
+
+Character movement uses the local player's normal client-owned physics, so
+other players already see the body move and fall. The extra white neon balls
+are local overlays, and Roblox does not replicate parts created by a
+LocalScript.
+
+To show tracked hands without a server script, enable
+`VRService.AvatarGestures` in the place settings. It must be set on the
+server, so a LocalScript cannot turn it on at runtime:
+
+- This repository's `default.project.json` sets it to `true` for the built
+  place.
+- In Studio, run `game:GetService("VRService").AvatarGestures = true` in the
+  command bar while editing and save the place. This is a saved place
+  property, not a server script.
+- `Workspace.AuthorityMode` must not be `Server`; this repository uses
+  `Automatic`. Server authority does not support `AvatarGestures`.
+
+With gestures enabled, Roblox gives the VR client network ownership of the
+tracked head and hand parts, so their motion replicates. This module then
+draws white neon balls on every remote avatar's `LeftHand`/`RightHand` parts
+(R6 arms are used as a fallback). Remote markers are cosmetic local copies:
+each client that should see them must run the module. In a built place the
+demo LocalScript does that for every player. In a loadstring setup, each
+player must execute the demo/module themselves.
+
+Roblox does not expose another player's VR status to clients, so the cosmetic
+markers follow the hand parts of every remote avatar. Only a VR player's hands
+move independently of the normal avatar animation.
+
+`ShowRemoteHands = true` is the default and can be changed at runtime with
+`SetRemoteHandsEnabled(boolean)`. Setting it to `false` hides the remote
+markers. If `AvatarGestures` is off or server authority is active, the module
+warns once in VR and keeps remote markers hidden. Other clients still see the
+avatar's regular hands, but not tracked controller movement or neon balls.
+
 ### `Menu:GetInputs()`
 
 Returns a fresh snapshot table. It does not require VR to be active; tracking
@@ -310,10 +442,16 @@ snapshot.Pointer    -- { Origin = Vector3, Direction = Vector3 } when the ray hi
 
 [`src/client/init.client.lua`](src/client/init.client.lua) exercises every
 element type, the world helpers and `GetInputs()`. It also draws a small demo
-scene near the default spawn. The menu itself only appears in VR, but the world
+scene near the default spawn and adds a Settings tab with **Gorilla Tag
+Movement** and **Remote Hand Balls** toggles. When built with
+`default.project.json`, every client in the place runs this demo and can see
+the remote hand markers. The menu itself only appears in VR, but the world
 helpers are visible in Studio for inspection.
 
-Use this loadstring to execute the demo.
+Use this loadstring to execute the demo. It loads both the UI library and the
+movement module from this repository if they are not already available under
+`ReplicatedStorage.Shared`.
+
 ```luau
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/client/init.client.lua"))()
 ```
@@ -328,5 +466,9 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/
   pointer, so it can stop the built-in pointer and use the full trigger range.
 - Multiple menus are supported. The laser pointer is restored only after the
   last menu is destroyed.
+- Remote neon hand markers are local overlays. Multiplayer hand motion comes
+  from `VRService.AvatarGestures`; a client script cannot create a new part
+  that replicates to everyone without server-side code or an existing
+  replicated object.
 - All menu and world instances are created on the client and are not
   replicated.

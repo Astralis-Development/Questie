@@ -13,7 +13,20 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local Questie = loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/shared/Questie.lua"))()
+local QUESTIE_SOURCE = "https://raw.githubusercontent.com/Astralis-Development/Questie/refs/heads/main/src/"
+
+-- A built place has the modules under ReplicatedStorage.Shared. When the demo
+-- is executed as a loadstring in another place, fall back to GitHub.
+local Shared = ReplicatedStorage:FindFirstChild("Shared")
+local Questie
+local GorillaTagMovement
+if Shared and Shared:FindFirstChild("Questie") and Shared:FindFirstChild("GorillaTagMovement") then
+	Questie = require(Shared.Questie)
+	GorillaTagMovement = require(Shared.GorillaTagMovement)
+else
+	Questie = loadstring(game:HttpGet(QUESTIE_SOURCE .. "shared/Questie.lua"))()
+	GorillaTagMovement = loadstring(game:HttpGet(QUESTIE_SOURCE .. "shared/GorillaTagMovement.lua"))()
+end
 
 local ACCENT = Color3.fromRGB(0, 230, 150)
 local DEMO_CENTER = Vector3.new(0, 5, -10)
@@ -30,6 +43,7 @@ local Menu = Questie.new({
 local Main = Menu:AddCategory("Main")
 local World = Menu:AddCategory("World")
 local VRTab = Menu:AddCategory("VR")
+local Settings = Menu:AddCategory("Settings")
 
 -- Main ---------------------------------------------------------------------
 
@@ -155,6 +169,29 @@ World:AddButton({
 	end,
 })
 
+-- Settings ----------------------------------------------------------------
+
+local gorillaMovement = GorillaTagMovement.new(Menu, {
+	ShowRemoteHands = true,
+})
+
+Settings:AddToggle({
+	Label = "Gorilla Tag Movement",
+	Value = false,
+	Callback = function(value)
+		gorillaMovement:SetEnabled(value)
+		print("[Questie demo] Gorilla Tag movement " .. (value and "enabled" or "disabled"))
+	end,
+})
+
+Settings:AddToggle({
+	Label = "Remote Hand Balls",
+	Value = true,
+	Callback = function(value)
+		gorillaMovement:SetRemoteHandsEnabled(value)
+	end,
+})
+
 -- VR / input snapshot ------------------------------------------------------
 
 local function formatSnapshot(snapshot)
@@ -242,4 +279,6 @@ end)
 
 -- Optional cleanup helper for testing in the command bar:
 --   _G.QuestieDemoMenu:Destroy()
+--   _G.QuestieDemoMovement:Destroy()
 _G.QuestieDemoMenu = Menu
+_G.QuestieDemoMovement = gorillaMovement

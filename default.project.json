@@ -19,6 +19,7 @@
 
     "Workspace": {
       "$properties": {
+        "AuthorityMode": "Automatic",
         "FilteringEnabled": true
       },
       "Baseplate": {
@@ -60,6 +61,12 @@
     "SoundService": {
       "$properties": {
         "RespectFilteringEnabled": true
+      }
+    },
+
+    "VRService": {
+      "$properties": {
+        "AvatarGestures": true
       }
     }
   }
