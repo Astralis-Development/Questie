@@ -1785,7 +1785,7 @@ local function createMenu(options)
 
 	function menu:_bindAccent(binding)
 		self._accentBindings[#self._accentBindings + 1] = binding
-		local ok, err = pcall(binding, self._accent())
+		local ok, err = pcall(binding, self:_accent())
 		if not ok then
 			warn("[Questie] Accent binding error: " .. tostring(err))
 		end

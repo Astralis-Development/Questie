@@ -171,6 +171,8 @@ World:AddButton({
 
 -- Settings ----------------------------------------------------------------
 
+local demoAlive = true
+
 local gorillaMovement = GorillaTagMovement.new(Menu, {
 	ShowRemoteHands = true,
 })
@@ -189,6 +191,24 @@ Settings:AddToggle({
 	Value = true,
 	Callback = function(value)
 		gorillaMovement:SetRemoteHandsEnabled(value)
+	end,
+})
+
+Settings:AddButton({
+	Label = "Destroy Menu",
+	Callback = function()
+		if not demoAlive then
+			return
+		end
+		demoAlive = false
+
+		-- The movement module owns its folder and the humanoid state, so it
+		-- has to go before the menu it reads input from.
+		gorillaMovement:Destroy()
+		Menu:Destroy()
+		_G.QuestieDemoMenu = nil
+		_G.QuestieDemoMovement = nil
+		print("[Questie demo] Menu destroyed")
 	end,
 })
 
@@ -244,6 +264,9 @@ readout:SetText(formatSnapshot(Menu:GetInputs()))
 -- every frame is unnecessary and this keeps the demo easy to read in VR.
 local elapsed = 0
 RunService.Heartbeat:Connect(function(dt)
+	if not demoAlive then
+		return
+	end
 	elapsed += dt
 	if elapsed < 0.15 then
 		return
@@ -270,6 +293,9 @@ end)
 -- with what the library sees.
 local lastA = false
 RunService.Heartbeat:Connect(function()
+	if not demoAlive then
+		return
+	end
 	local snapshot = Menu:GetInputs()
 	if snapshot.A and not lastA then
 		print("[Questie demo] A button pressed. Toggle is " .. tostring(demoToggle:Get()))

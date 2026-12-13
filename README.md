@@ -443,10 +443,12 @@ snapshot.Pointer    -- { Origin = Vector3, Direction = Vector3 } when the ray hi
 [`src/client/init.client.lua`](src/client/init.client.lua) exercises every
 element type, the world helpers and `GetInputs()`. It also draws a small demo
 scene near the default spawn and adds a Settings tab with **Gorilla Tag
-Movement** and **Remote Hand Balls** toggles. When built with
-`default.project.json`, every client in the place runs this demo and can see
-the remote hand markers. The menu itself only appears in VR, but the world
-helpers are visible in Studio for inspection.
+Movement** and **Remote Hand Balls** toggles plus a **Destroy Menu** button.
+The button shuts down the movement module first (restoring the humanoid) and
+then destroys the menu. When built with `default.project.json`, every client
+in the place runs this demo and can see the remote hand markers. The menu
+itself only appears in VR, but the world helpers are visible in Studio for
+inspection.
 
 Use this loadstring to execute the demo. It loads both the UI library and the
 movement module from this repository if they are not already available under
