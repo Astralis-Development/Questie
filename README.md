@@ -121,7 +121,9 @@ The menu is intentionally invisible and inactive outside VR:
 
 - `VRService.VREnabled` must be true.
 - The hand passed in `Lib.new({ Hand = ... })` must be tracked by the headset.
-- If either condition becomes false, the menu, pointer and open keyboard are
+- By default, that hand's grip must be pressed (`RequireGrip = false` removes
+  this requirement).
+- If any condition becomes false, the menu, pointer and open keyboard are
   hidden and input capture is released.
 - World helpers are normal client-side instances and remain visible; they are
   useful for tracers, health bars and debug drawing regardless of menu state.
@@ -131,7 +133,8 @@ destroying it. `Menu:Toggle()` flips that state.
 
 ## Controls
 
-- The menu is held above the configured hand and faces the headset.
+- Hold the configured hand's grip to show the menu; release it to hide.
+- The menu is held above that hand and faces the headset.
 - The other controller is the pointer.
 - Press the pointer controller's trigger to click UI elements.
 - Hold the trigger and move the pointer to drag sliders and the color picker.
@@ -151,8 +154,9 @@ destroying it. `Menu:Toggle()` flips that state.
 | --- | --- | --- |
 | `Title` | `string` | Menu title. Defaults to `"Questie"`. |
 | `AccentColor` | `Color3` or `function(): Color3` | Accent color. A callback is re-evaluated about every 0.2 seconds. |
-| `Scale` | `number` | Menu scale, clamped to `0.25`–`3`. Defaults to `1`. The prompt example uses `0.5`. |
+| `Scale` | `number` | Menu scale, clamped to `0.25`-`3`. Defaults to `1`. The prompt example uses `0.5`. |
 | `Hand` | `"Left"` or `"Right"` | Hand that holds the menu. The other hand points. Defaults to `"Left"`. |
+| `RequireGrip` | `boolean` | Show the menu only while the holding hand's grip is pressed. Defaults to `true`; pass `false` to keep it visible whenever VR and the hand are tracked. |
 
 Returns a `Menu`.
 
@@ -303,6 +307,9 @@ While enabled in VR:
   releases, the last eight frames of body velocity are averaged and converted
   into a launch (multiplied by `JumpMultiplier` and capped by
   `MaxJumpSpeed`). This is what produces flings and momentum chains.
+- The `HumanoidRootPart` collider is disabled while movement is active, so
+  the body does not catch on walls or ledges the hands are sliding over. The
+  original `CanCollide` value is restored when movement stops.
 - A head sphere cast prevents the body movement from pushing the head through
   geometry. A hand pulled too far from its contact point is unstuck when the
   path back to the head is clear.
@@ -331,6 +338,7 @@ and these tuning values:
 | `SingleHandSlideFactor` | `0.001` | Slip for one hand. |
 | `Precision` | `0.995` | Sphere-cast precision. |
 | `HandGravity` | `9.8 * Scale` | Downward tracking compensation for the hand sweep. |
+| `DisableRootCollision` | `true` | Disable `HumanoidRootPart.CanCollide` while movement is active. |
 | `MaxSpeed` | `MaxJumpSpeed` | Legacy alias for `MaxJumpSpeed`. |
 
 `Scale` is the number of Roblox studs per Gorilla Tag metre. The defaults are

@@ -316,6 +316,11 @@ local function triggerDown(hand)
 	return state.TriggerPressed or state.Trigger > 0.5
 end
 
+local function gripDown(hand)
+	local state = VR_INPUT[hand]
+	return state.GripPressed or state.Grip > 0.5
+end
+
 -- VR snapshot -------------------------------------------------------------
 
 local function isUserCFrameEnabled(userCFrame)
@@ -1758,6 +1763,7 @@ local function createMenu(options)
 		_scale = scale,
 		_accentSource = options.AccentColor,
 		_userVisible = true,
+		_requireGrip = options.RequireGrip ~= false,
 		_destroyed = false,
 		_categories = {},
 		_activeCategory = nil,
@@ -1880,16 +1886,6 @@ local function createMenu(options)
 		Parent = header,
 	})
 
-	local subtitle = makeLabel({
-		Name = "Subtitle",
-		Text = string.format("VR INTERFACE  /  HOLD %s  /  POINT %s", string.upper(hand), string.upper(pointerHand)),
-		Position = UDim2.fromOffset(50, 74),
-		Size = UDim2.fromOffset(740, 24),
-		TextSize = 15,
-		TextColor3 = Theme.TextDim,
-		Parent = header,
-	})
-
 	local badge = makeFrame({
 		Name = "Badge",
 		Position = UDim2.fromOffset(820, 40),
@@ -1949,18 +1945,6 @@ local function createMenu(options)
 	})
 	menu._tabScroll = tabScroll
 
-	local sidebarHint = makeLabel({
-		Name = "SidebarHint",
-		Text = string.format("HOLD  %s HAND\nPOINT  %s HAND", string.upper(hand), string.upper(pointerHand)),
-		Position = UDim2.fromOffset(LAYOUT.SidebarX, 1278),
-		Size = UDim2.fromOffset(LAYOUT.SidebarWidth, 66),
-		TextSize = 12,
-		LineHeight = 1.4,
-		TextColor3 = Theme.TextFaint,
-		TextYAlignment = Enum.TextYAlignment.Top,
-		Parent = root,
-	})
-
 	makeFrame({
 		Name = "SidebarDivider",
 		Position = UDim2.fromOffset(286, 158),
@@ -2016,17 +2000,6 @@ local function createMenu(options)
 		Parent = root,
 	})
 	menu._scroll = scroll
-
-	makeLabel({
-		Name = "FooterHint",
-		Text = "POINT AND PRESS TRIGGER TO SELECT   /   HOVER THE TOP OR BOTTOM EDGE TO SCROLL",
-		Position = UDim2.fromOffset(LAYOUT.ContentX, 1362),
-		Size = UDim2.fromOffset(LAYOUT.ContentWidth, 20),
-		TextSize = 12,
-		TextColor3 = Theme.TextFaint,
-		TextXAlignment = Enum.TextXAlignment.Center,
-		Parent = root,
-	})
 
 	-- Keyboard overlay -----------------------------------------------------
 	local keyboardOverlay = makeFrame({
@@ -2215,7 +2188,6 @@ local function createMenu(options)
 	menu._pointer = pointer
 	menu._contentTitle = contentTitle
 	menu._contentCount = contentCount
-	menu._sidebarHint = sidebarHint
 
 	disableLaserPointer()
 	activeMenus[#activeMenus + 1] = menu
@@ -2227,6 +2199,9 @@ local function createMenu(options)
 			return false
 		end
 		if VRService.VREnabled ~= true then
+			return false
+		end
+		if self._requireGrip and not gripDown(self._hand) then
 			return false
 		end
 		return isUserCFrameEnabled(self._handEnum)

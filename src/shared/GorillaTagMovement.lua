@@ -25,6 +25,8 @@
 	- Surfaces can set a "GorillaSlip" attribute (0..1) to change how much a
 	  braced hand slides. The default is 0.03 when both hands are touching and
 	  0.001 for a single hand.
+	- The HumanoidRootPart collider is disabled while movement is active and
+	  its previous CanCollide value is restored when movement stops.
 
 	Unity units are metres. Roblox uses studs, so the port exposes a Scale
 	option (default 3 studs per metre) that converts the original constants.
@@ -319,6 +321,9 @@ function GorillaTagMovement.new(menu, options)
 		1000
 	)
 	self._orientBody = options.OrientBody ~= false
+	self._disableRootCollision = options.DisableRootCollision ~= false
+	self._collisionRoot = nil
+	self._savedRootCanCollide = nil
 	self._maxHandTravel = math.max(2, self._maxArmLength * 1.5)
 	self._maxTeleportDistance = math.max(20, self._maxArmLength * 6)
 
@@ -462,7 +467,19 @@ end
 -- Humanoid, so the Humanoid is put into PlatformStand while this module owns
 -- the root part. Walking, jumping and auto-rotation are disabled and restored
 -- when movement is switched off.
+function GorillaTagMovement:_restoreRootCollision()
+	local root = self._collisionRoot
+	local saved = self._savedRootCanCollide
+	self._collisionRoot = nil
+	self._savedRootCanCollide = nil
+	if root and root.Parent and saved ~= nil then
+		root.CanCollide = saved
+	end
+end
+
 function GorillaTagMovement:_restoreHumanoidState()
+	self:_restoreRootCollision()
+
 	local humanoid = self._suppressedHumanoid
 	local saved = self._savedHumanoidState
 	self._suppressedHumanoid = nil
@@ -476,7 +493,7 @@ function GorillaTagMovement:_restoreHumanoidState()
 	end
 end
 
-function GorillaTagMovement:_suppressHumanoid(humanoid)
+function GorillaTagMovement:_suppressHumanoid(humanoid, root)
 	if self._suppressedHumanoid ~= humanoid then
 		self:_restoreHumanoidState()
 		self._suppressedHumanoid = humanoid
@@ -493,6 +510,18 @@ function GorillaTagMovement:_suppressHumanoid(humanoid)
 	humanoid.JumpHeight = 0
 	humanoid.AutoRotate = false
 	humanoid.PlatformStand = true
+
+	-- The root collider would otherwise fight the hand-driven movement and
+	-- catch on ledges the hands are sliding over. Player.cs moves a Rigidbody
+	-- with its own capsule, so the Roblox root is taken out of collision here.
+	if self._disableRootCollision and root then
+		if self._collisionRoot ~= root then
+			self:_restoreRootCollision()
+			self._collisionRoot = root
+			self._savedRootCanCollide = root.CanCollide
+		end
+		root.CanCollide = false
+	end
 end
 
 function GorillaTagMovement:_resetTracking()
@@ -1190,7 +1219,7 @@ function GorillaTagMovement:_update(dt)
 	end
 	dt = math.clamp(dt, 1 / 240, 0.1)
 
-	self:_suppressHumanoid(humanoid)
+	self:_suppressHumanoid(humanoid, root)
 	self._rayParams.FilterDescendantsInstances = { character, self._folder }
 
 	local headPosition, leftPosition, rightPosition, headCFrame = self:_trackedPositions(snapshot)
