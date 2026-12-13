@@ -134,7 +134,9 @@ destroying it. `Menu:Toggle()` flips that state.
 ## Controls
 
 - Hold the configured hand's grip to show the menu; release it to hide.
-- The menu is held above that hand and faces the headset.
+- The menu is held above that hand. Its screen faces the direction to the
+  right of the hand's look vector and rolls with the hand, instead of turning
+  to face the headset.
 - The other controller is the pointer.
 - Press the pointer controller's trigger to click UI elements.
 - Hold the trigger and move the pointer to drag sliders and the color picker.
@@ -306,10 +308,13 @@ While enabled in VR:
   hand and its contact point, so the body follows the hand directly.
 - If both hands are touching, their movement is averaged; with one hand, that
   hand moves the body alone.
-- While a hand is touching, the character's velocity is cleared. When the hand
-  releases, the last eight frames of body velocity are averaged and converted
-  into a launch (multiplied by `JumpMultiplier` and capped by
-  `MaxJumpSpeed`). This is what produces flings and momentum chains.
+- While a hand is touching, the character's velocity is held at zero for the
+  final contact state, including downward velocity from gravity. This stops
+  the body creeping down a gripped surface or being pushed by stale velocity.
+- When the hands release, the last eight frames of body velocity are averaged
+  and converted into a launch (multiplied by `JumpMultiplier` and capped by
+  `MaxJumpSpeed`). The launch is applied on the first frame with no contact,
+  which keeps flings and momentum chains without fighting the grip.
 - Every character body part is collisionless while movement is active, so the
   body cannot catch on walls, ledges or props. The hand sphere casts and the
   head/camera sphere cast are the only movement collisions with the world.
@@ -484,7 +489,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Astralis-Development/
 - The menu's physical size is `1000 × 1400` canvas pixels at
   `0.0015 studs/pixel × Scale`. The prompt's `Scale = 0.5` therefore produces a
   panel about `0.75 × 1.05` studs.
-- The menu faces the headset horizontally and sits above the holding hand.
+- The menu sits above the holding hand and faces the direction to the right of
+  the hand's look vector, so it follows the controller instead of the headset.
 - The library uses a custom ray/plane pointer rather than Roblox's laser
   pointer, so it can stop the built-in pointer and use the full trigger range.
 - Multiple menus are supported. The laser pointer is restored only after the

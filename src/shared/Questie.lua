@@ -11,7 +11,9 @@
 			Hand = "Left",
 		})
 
-	The menu is a world-space SurfaceGui mounted above one VR controller.
+	The menu is a world-space SurfaceGui mounted above one VR controller. Its
+	screen faces the direction to the right of that controller's look vector and
+	rolls with the controller instead of turning to face the headset.
 	The other controller is the pointer; its trigger presses UI elements.
 	Nothing is shown unless VR is active and the holding hand is tracked.
 ]]
@@ -2608,22 +2610,36 @@ local function createMenu(options)
 		end
 
 		local handWorld = trackedCFrame(self._handEnum)
-		local headWorld = trackedCFrame(Enum.UserCFrame.Head)
 		local handPosition = handWorld.Position
-		local headPosition = headWorld.Position
-		local flat = Vector3.new(headPosition.X - handPosition.X, 0, headPosition.Z - handPosition.Z)
-		if flat.Magnitude < 1e-3 then
-			flat = camera.CFrame.LookVector
-			flat = Vector3.new(flat.X, 0, flat.Z)
+
+		-- The menu is mounted to the holding hand instead of turning to face
+		-- the headset. Its screen normal is the direction to the right of the
+		-- hand's look vector, and the screen up follows the hand's up vector,
+		-- so the panel turns and rolls with the controller.
+		local face = handWorld.RightVector
+		local up = handWorld.UpVector
+		local flatFace = Vector3.new(face.X, 0, face.Z)
+		if math.abs(face.Y) > 0.99 or flatFace.Magnitude < 1e-3 then
+			-- The controller is rolled so its right axis points almost
+			-- straight up or down, which gives lookAt no stable screen
+			-- orientation. Keep the panel upright and face the horizontal
+			-- right of the hand's look direction instead.
+			local flatLook = Vector3.new(handWorld.LookVector.X, 0, handWorld.LookVector.Z)
+			if flatLook.Magnitude < 1e-3 then
+				local cameraLook = camera.CFrame.LookVector
+				flatLook = Vector3.new(cameraLook.X, 0, cameraLook.Z)
+			end
+			if flatLook.Magnitude < 1e-3 then
+				flatLook = Vector3.new(0, 0, -1)
+			end
+			face = flatLook.Unit:Cross(Vector3.yAxis)
+			up = Vector3.yAxis
 		end
-		if flat.Magnitude < 1e-3 then
-			flat = Vector3.new(0, 0, -1)
-		end
-		flat = flat.Unit
+		face = face.Unit
 
 		local partSize = self._part.Size
-		local center = handPosition + Vector3.new(0, partSize.Y * 0.5 + 0.05, 0) + flat * 0.07
-		local target = CFrame.lookAt(center, center + flat)
+		local center = handPosition + Vector3.new(0, partSize.Y * 0.5 + 0.05, 0) + face * 0.07
+		local target = CFrame.lookAt(center, center + face, up)
 		if not self._hasSnapped or (self._part.CFrame.Position - center).Magnitude > 4 then
 			self._part.CFrame = target
 			self._hasSnapped = true

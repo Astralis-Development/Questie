@@ -15,9 +15,11 @@
 	  point, so the body follows the hand one-to-one.
 	- With both hands touching, body movement is the average of both hands.
 	  With one hand touching, it is used directly.
-	- While touching, the character's velocity is cleared. On release, a short
-	  history of body velocity is averaged and converted into a launch, capped
-	  by maxJumpSpeed.
+	- While touching, the character's velocity is held at zero for the final
+	  contact state. A short history of body velocity is averaged into a launch
+	  that is applied on the first frame after release, capped by maxJumpSpeed.
+	  Delaying it to release stops gravity and old velocity from pushing the
+	  body around while a hand is still braced.
 	- A head sphere cast prevents the body movement from pushing the head
 	  through geometry.
 	- A hand that is pulled too far from its follower is unstuck if the line
@@ -380,6 +382,7 @@ function GorillaTagMovement.new(menu, options)
 	self._velocityHistory = {}
 	self._velocityIndex = 1
 	self._averageVelocity = Vector3.zero
+	self._pendingLaunch = nil
 	self._lastRootPosition = nil
 	self._lastHead = nil
 	self._lastLeft = nil
@@ -676,6 +679,7 @@ function GorillaTagMovement:_resetTracking()
 	self._wasLeftTouching = false
 	self._wasRightTouching = false
 	self._averageVelocity = Vector3.zero
+	self._pendingLaunch = nil
 	self._velocityHistory = table.create(self._velocityHistorySize, Vector3.zero)
 	self._velocityIndex = 1
 	self._lastLaunchSpeed = 0
@@ -685,6 +689,7 @@ function GorillaTagMovement:_resetVelocityHistory(rootPosition)
 	self._velocityHistory = table.create(self._velocityHistorySize, Vector3.zero)
 	self._velocityIndex = 1
 	self._averageVelocity = Vector3.zero
+	self._pendingLaunch = nil
 	self._lastRootPosition = rootPosition
 end
 
@@ -1102,6 +1107,11 @@ function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
 	local offset = targetY - root.Position.Y
 	if math.abs(offset) > 1e-4 then
 		root.CFrame = root.CFrame + Vector3.new(0, offset, 0)
+		-- The support correction is not body movement. Keep it out of the
+		-- launch history measured by _storeVelocities next frame.
+		if self._lastRootPosition then
+			self._lastRootPosition = root.Position
+		end
 	end
 	if velocity.Y < 0 then
 		root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
@@ -1238,14 +1248,8 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 	end
 
 	if bodyMovement.Magnitude > 1e-7 then
-		if leftColliding or rightColliding then
-			root.AssemblyLinearVelocity = Vector3.zero
-		end
 		self:_moveRoot(root, bodyMovement, headCFrame)
 	else
-		if leftColliding or rightColliding then
-			root.AssemblyLinearVelocity = Vector3.zero
-		end
 		-- Still keep the body upright and facing the head while airborne.
 		self:_moveRoot(root, Vector3.zero, headCFrame)
 	end
@@ -1313,20 +1317,28 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 
 	self:_storeVelocities(root, dt)
 
-	-- Release launch. The average is a short history of body velocity, so a
-	-- hand sweep that moved the body keeps its momentum after the hand leaves
-	-- the surface.
-	if (leftColliding or rightColliding) then
+	-- Player.cs zeroes the rigidbody velocity whenever a hand cast hits. The
+	-- port only did that around the initial casts, so a contact first found by
+	-- the final follower casts could leave gravity running all frame. Compute
+	-- the swing velocity from the gripping frame first, then hold the body
+	-- still for the final contact state.
+	local contactBeforeUnstick = leftColliding or rightColliding
+	local wasTouching = self._wasLeftTouching or self._wasRightTouching
+	if contactBeforeUnstick then
 		local average = self._averageVelocity
 		local magnitude = average.Magnitude
 		if magnitude > self._velocityLimit then
 			if magnitude * self._jumpMultiplier > self._maxJumpSpeed then
-				root.AssemblyLinearVelocity = average.Unit * self._maxJumpSpeed
+				self._pendingLaunch = average.Unit * self._maxJumpSpeed
 				self._lastLaunchSpeed = self._maxJumpSpeed
 			else
-				root.AssemblyLinearVelocity = average * self._jumpMultiplier
+				self._pendingLaunch = average * self._jumpMultiplier
 				self._lastLaunchSpeed = magnitude * self._jumpMultiplier
 			end
+		else
+			-- The original leaves velocity at zero when the measured swing is
+			-- under the limit; do not keep an older, larger swing around.
+			self._pendingLaunch = nil
 		end
 	end
 
@@ -1339,6 +1351,24 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 	if rightColliding and rightTracked and self:_shouldUnstick(movedRight, self._lastRight, movedHead) then
 		self._lastRight = movedRight
 		rightColliding = false
+	end
+
+	local touching = leftColliding or rightColliding
+
+	-- A touching hand owns the body velocity: zero it after the final contact
+	-- check, not just around the initial casts. The swing measured while
+	-- braced is applied on the first frame with no contact, which keeps the
+	-- launch but removes the constant downward pull of gravity and average
+	-- velocity while the hand is stuck to a surface.
+	if touching then
+		root.AssemblyLinearVelocity = Vector3.zero
+	elseif contactBeforeUnstick or wasTouching then
+		if self._pendingLaunch then
+			root.AssemblyLinearVelocity = self._pendingLaunch
+		end
+		self._pendingLaunch = nil
+	else
+		self._pendingLaunch = nil
 	end
 
 	self._leftTouching = leftColliding
