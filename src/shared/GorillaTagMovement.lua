@@ -18,23 +18,29 @@
 	- While touching, the character's velocity is held at zero for the final
 	  contact state. A short history of body velocity is averaged into a launch
 	  that is applied on the first frame after release, capped by maxJumpSpeed.
-	  Delaying it to release stops gravity and old velocity from pushing the
-	  body around while a hand is still braced.
-	- A head sphere cast keeps the rendered camera out of geometry. Root
-	  corrections are measured from the current physical head position, so
-	  leaning into a wall is blocked at the wall instead of pushing the body
-	  into it. A ceiling clamp suppresses the floor probe for that frame, so
-	  it cannot lift the camera back into the ceiling.
+	- A head sphere cast keeps the rendered camera out of geometry. A ceiling
+	  clamp suppresses the floor probe for that frame.
 	- A hand that is pulled too far from its follower is unstuck if the line
 	  back to the head is clear.
 	- Surfaces can set a "GorillaSlip" attribute (0..1) to change how much a
-	  braced hand slides. The default is 0.03 when both hands are touching and
-	  0.001 for a single hand.
-	- While movement is active, every character body part is made collisionless.
-	  Only the hand and head sphere casts collide with world geometry. A small
-	  downward ground probe keeps the collisionless body standing on floors.
-	- Set TorsoHitboxSize to add an invisible, welded torso collider for body
-	  collisions with walls, ceilings and props. It is off by default.
+	  braced hand slides.
+
+	Character handling while movement is active
+	-------------------------------------------
+	- The Humanoid is PlatformStanding, with walking, jumping and auto-rotate
+	  turned off.
+	- The character's Head is its only collider. Every other part, including
+	  HumanoidRootPart, has CanCollide = false. The Humanoid rewrites the
+	  collision of some body parts on its own, so this is enforced right
+	  before every physics step rather than once.
+	- The root is rotated to the full headset orientation (yaw, pitch and
+	  roll). The rotation pivots around the camera focus point, which sits at
+	  the neck, so turning or tilting the head does not swing the camera or
+	  sweep the Head collider through walls.
+	- Body velocity for launches is measured at that pivot, so head rotation
+	  is never mistaken for body movement.
+	- Everything is restored when movement stops: collisions, humanoid
+	  properties, and an upright (yaw-only) root.
 
 	Unity units are metres. Roblox uses studs, so the port exposes a Scale
 	option (default 3 studs per metre) that converts the original constants.
@@ -42,22 +48,11 @@
 
 	Multiplayer visibility
 	---------------------
-	Roblox replicates the local character's physics, so the body movement and
-	falling are already visible to other players. Client-created parts are not
-	replicated, though, so the local neon balls cannot be sent to other clients
-	directly.
-
-	The serverless way to show tracked hands is VRService.AvatarGestures. It
-	must be enabled in the place settings (it cannot be enabled from this
-	LocalScript). Roblox then gives the VR client network ownership of the
-	parts that track its head and hands, so their movement replicates. This
-	module draws its own white neon balls on the replicated LeftHand/RightHand
-	parts (or R6 arms) of other players. Every client that runs this module
-	will therefore see the hand markers.
-
-	Roblox does not expose another player's VR status to clients, so these
-	cosmetic markers follow the hand parts of every remote avatar. Only a VR
-	player's hands move independently of the normal avatar animation.
+	Roblox replicates the local character's physics, so body movement is
+	visible to other players. Client-created parts are not replicated, so this
+	module draws its own neon balls on the replicated LeftHand/RightHand parts
+	(or R6 arms) of other players. That requires VRService.AvatarGestures to
+	be enabled in the place settings.
 
 	Usage:
 		local GorillaTagMovement = require(ReplicatedStorage.Shared.GorillaTagMovement)
@@ -69,12 +64,6 @@
 				movement:SetEnabled(value)
 			end,
 		})
-
-	The module requires a Questie menu so it can use the same head-scaled hand
-	CFrames as the menu pointer. Local movement and local balls stay inactive
-	outside VR. Remote hand markers are cosmetic and require
-	VRService.AvatarGestures to be enabled in the place. They are on by default;
-	use SetRemoteHandsEnabled(false) to hide them.
 ]]
 
 local Players = game:GetService("Players")
@@ -108,10 +97,20 @@ local DEFAULTS = {
 	GroundFriction = 6,
 }
 
+-- Camera focus offsets used by Roblox's PlayerModule (BaseCamera). The VR
+-- camera is anchored to root.CFrame:PointToWorldSpace(offset), so rotating
+-- the root around this point leaves the camera where it is.
+local R15_HEAD_OFFSET = Vector3.new(0, 1.5, 0)
+local R15_HEAD_OFFSET_NO_SCALING = Vector3.new(0, 2, 0)
+local R6_HEAD_OFFSET = Vector3.new(0, 1.5, 0)
+local DEFAULT_ROOT_HEIGHT = 2
+
 local SLIP_ATTRIBUTES = { "GorillaSlip", "SlipPercentage", "GorillaTagSlip" }
 
 local GorillaTagMovement = {}
 GorillaTagMovement.__index = GorillaTagMovement
+
+-- Helpers -----------------------------------------------------------------
 
 local function createBall(parent, size)
 	local ball = Instance.new("Part")
@@ -130,10 +129,6 @@ local function createBall(parent, size)
 	ball.Locked = true
 	ball.TopSurface = Enum.SurfaceType.Smooth
 	ball.BottomSurface = Enum.SurfaceType.Smooth
-	ball.LeftSurface = Enum.SurfaceType.Smooth
-	ball.RightSurface = Enum.SurfaceType.Smooth
-	ball.FrontSurface = Enum.SurfaceType.Smooth
-	ball.BackSurface = Enum.SurfaceType.Smooth
 	ball.Transparency = 1
 	ball.Parent = parent
 	return ball
@@ -153,11 +148,49 @@ local function resolveCharacter(player)
 end
 
 local function isFiniteVector3(value)
-	return value
+	return value ~= nil
 		and value.X == value.X and value.Y == value.Y and value.Z == value.Z
 		and math.abs(value.X) < 1e6
 		and math.abs(value.Y) < 1e6
 		and math.abs(value.Z) < 1e6
+end
+
+local function isValidRotation(cframe)
+	if not cframe then
+		return false
+	end
+	local look = cframe.LookVector
+	local up = cframe.UpVector
+	return isFiniteVector3(look) and isFiniteVector3(up) and look.Magnitude > 0.5 and up.Magnitude > 0.5
+end
+
+local function yawOnly(cframe)
+	local look = cframe.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 1e-4 then
+		-- Looking straight up or down: fall back to the up vector, which
+		-- points the way the face is turned.
+		local up = cframe.UpVector
+		flat = Vector3.new(up.X, 0, up.Z) * (look.Y > 0 and -1 or 1)
+		if flat.Magnitude < 1e-4 then
+			return CFrame.identity
+		end
+	end
+	return CFrame.Angles(0, math.atan2(-flat.X, -flat.Z), 0)
+end
+
+local function cameraPivotOffset(humanoid, root)
+	local offset
+	if humanoid.RigType == Enum.HumanoidRigType.R15 then
+		if humanoid.AutomaticScalingEnabled then
+			offset = R15_HEAD_OFFSET + Vector3.new(0, (root.Size.Y - DEFAULT_ROOT_HEIGHT) * 0.5, 0)
+		else
+			offset = R15_HEAD_OFFSET_NO_SCALING
+		end
+	else
+		offset = R6_HEAD_OFFSET
+	end
+	return offset + humanoid.CameraOffset
 end
 
 -- R15 rigs have separate hand parts. R6 rigs do not, so fall back to the end
@@ -197,43 +230,6 @@ local function optionNumber(options, name, default, minimum, maximum)
 	return value
 end
 
--- TorsoHitboxSize accepts a single number (cube side) or a Vector3. Anything
--- else, including nil/false, disables the hitbox.
-local function parseTorsoHitboxSize(value)
-	if value == nil or value == false then
-		return nil
-	end
-
-	local function clampAxis(axis)
-		axis = tonumber(axis)
-		if not axis or axis ~= axis then
-			return nil
-		end
-		return math.clamp(math.abs(axis), 0.1, 16)
-	end
-
-	if typeof(value) == "number" then
-		local side = clampAxis(value)
-		if not side then
-			return nil
-		end
-		return Vector3.new(side, side, side)
-	end
-
-	if typeof(value) == "Vector3" then
-		local x = clampAxis(value.X)
-		local y = clampAxis(value.Y)
-		local z = clampAxis(value.Z)
-		if not x or not y or not z then
-			return nil
-		end
-		return Vector3.new(x, y, z)
-	end
-
-	warn("[Questie] TorsoHitboxSize must be a number or Vector3; ignoring it")
-	return nil
-end
-
 local function projectOnPlane(vector, normal)
 	return vector - normal * vector:Dot(normal)
 end
@@ -255,17 +251,7 @@ local function readSlipAttribute(instance)
 	return nil
 end
 
-local function flatHeadYaw(headCFrame)
-	if not headCFrame then
-		return nil
-	end
-	local look = headCFrame.LookVector
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 1e-4 then
-		return nil
-	end
-	return math.atan2(-flat.X, -flat.Z)
-end
+-- Construction --------------------------------------------------------------
 
 function GorillaTagMovement.new(menu, options)
 	if type(menu) ~= "table" or type(menu.GetInputs) ~= "function" then
@@ -282,35 +268,14 @@ function GorillaTagMovement.new(menu, options)
 	self._debug = options.Debug == true
 
 	local scale = optionNumber(options, "Scale", DEFAULTS.Scale, 0.25, 20)
-	self._scale = scale
-
-	local ballSize = optionNumber(options, "BallSize", DEFAULTS.BallSize, 0.1, 1.2)
-	self._ballSize = ballSize
+	self._ballSize = optionNumber(options, "BallSize", DEFAULTS.BallSize, 0.1, 1.2)
 
 	self._velocityHistorySize = math.floor(
 		optionNumber(options, "VelocityHistorySize", GORILLA.VelocityHistorySize, 2, 64)
 	)
-	self._maxArmLength = optionNumber(
-		options,
-		"MaxArmLength",
-		GORILLA.MaxArmLength * scale,
-		0.5,
-		100
-	)
-	self._unstickDistance = optionNumber(
-		options,
-		"UnstickDistance",
-		GORILLA.UnstickDistance * scale,
-		0.1,
-		100
-	)
-	self._velocityLimit = optionNumber(
-		options,
-		"VelocityLimit",
-		GORILLA.VelocityLimit * scale,
-		0,
-		1000
-	)
+	self._maxArmLength = optionNumber(options, "MaxArmLength", GORILLA.MaxArmLength * scale, 0.5, 100)
+	self._unstickDistance = optionNumber(options, "UnstickDistance", GORILLA.UnstickDistance * scale, 0.1, 100)
+	self._velocityLimit = optionNumber(options, "VelocityLimit", GORILLA.VelocityLimit * scale, 0, 1000)
 	self._maxJumpSpeed = optionNumber(
 		options,
 		"MaxJumpSpeed",
@@ -318,95 +283,45 @@ function GorillaTagMovement.new(menu, options)
 		1,
 		2000
 	)
-	self._jumpMultiplier = optionNumber(
-		options,
-		"JumpMultiplier",
-		GORILLA.JumpMultiplier,
-		0.1,
-		10
-	)
-	self._handRadius = optionNumber(
-		options,
-		"HandRadius",
-		GORILLA.HandRadius * scale,
-		0.01,
-		2
-	)
-	self._headRadius = optionNumber(
-		options,
-		"HeadRadius",
-		GORILLA.HeadRadius * scale,
-		0.05,
-		5
-	)
-	self._slideFactor = optionNumber(
-		options,
-		"SlideFactor",
-		GORILLA.SlideFactor,
-		0,
-		1
-	)
-	self._singleHandSlideFactor = optionNumber(
-		options,
-		"SingleHandSlideFactor",
-		GORILLA.SingleHandSlideFactor,
-		0,
-		1
-	)
-	self._precision = optionNumber(
-		options,
-		"Precision",
-		GORILLA.Precision,
-		0.5,
-		0.9999
-	)
-	self._handGravity = optionNumber(
-		options,
-		"HandGravity",
-		GORILLA.HandGravity * scale,
-		0,
-		1000
-	)
+	self._jumpMultiplier = optionNumber(options, "JumpMultiplier", GORILLA.JumpMultiplier, 0.1, 10)
+	self._handRadius = optionNumber(options, "HandRadius", GORILLA.HandRadius * scale, 0.01, 2)
+	self._headRadius = optionNumber(options, "HeadRadius", GORILLA.HeadRadius * scale, 0.05, 5)
+	self._slideFactor = optionNumber(options, "SlideFactor", GORILLA.SlideFactor, 0, 1)
+	self._singleHandSlideFactor =
+		optionNumber(options, "SingleHandSlideFactor", GORILLA.SingleHandSlideFactor, 0, 1)
+	self._precision = optionNumber(options, "Precision", GORILLA.Precision, 0.5, 0.9999)
+	self._handGravity = optionNumber(options, "HandGravity", GORILLA.HandGravity * scale, 0, 1000)
 	-- Roblox's default gravity (196.2) is far stronger than Gorilla Tag's at
 	-- this scale, so the character gets its own gravity while movement is on.
-	self._bodyGravity = optionNumber(
-		options,
-		"BodyGravity",
-		GORILLA.BodyGravity * scale,
-		0,
-		1000
-	)
-	self._groundFriction = optionNumber(
-		options,
-		"GroundFriction",
-		DEFAULTS.GroundFriction,
-		0,
-		100
-	)
-	self._gravityForce = nil
-	self._gravityAttachment = nil
+	self._bodyGravity = optionNumber(options, "BodyGravity", GORILLA.BodyGravity * scale, 0, 1000)
+	self._groundFriction = optionNumber(options, "GroundFriction", DEFAULTS.GroundFriction, 0, 100)
 	self._orientBody = options.OrientBody ~= false
-	self._disableRootCollision = options.DisableRootCollision ~= false
 	self._groundSupport = options.GroundSupport ~= false
-	self._torsoHitboxSize = parseTorsoHitboxSize(options.TorsoHitboxSize)
-	self._torsoHitbox = nil
-	self._torsoHitboxWeld = nil
-	self._bodyCollisionCharacter = nil
-	self._savedBodyCollisions = {}
 	self._maxHandTravel = math.max(2, self._maxArmLength * 1.5)
 	self._maxTeleportDistance = math.max(20, self._maxArmLength * 6)
 
-	self._previous = {}
-	self._suppressedHumanoid = nil
-	self._savedHumanoidState = nil
+	if options.TorsoHitboxSize ~= nil or options.DisableRootCollision ~= nil then
+		warn("[Questie] TorsoHitboxSize and DisableRootCollision are no longer used; only the Head collides")
+	end
+
+	-- Character ownership.
+	self._character = nil
 	self._humanoid = nil
 	self._root = nil
+	self._head = nil
+	self._pivotOffset = R15_HEAD_OFFSET
+	self._savedHumanoidState = nil
+	self._savedCollisions = {}
+	self._characterConnections = {}
+	self._gravityForce = nil
+	self._gravityAttachment = nil
 
+	-- Tracking state.
 	self._velocityHistory = {}
 	self._velocityIndex = 1
 	self._averageVelocity = Vector3.zero
 	self._pendingLaunch = nil
-	self._lastRootPosition = nil
+	self._lastPivot = nil
 	self._lastHead = nil
 	self._lastLeft = nil
 	self._lastRight = nil
@@ -440,12 +355,18 @@ function GorillaTagMovement.new(menu, options)
 	self._rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	self._rayParams.RespectCanCollide = true
 
-	self._connection = RunService.RenderStepped:Connect(function(dt)
-		local ok, err = pcall(function()
-			self:_update(dt)
-		end)
+	self._renderConnection = RunService.RenderStepped:Connect(function(dt)
+		local ok, err = pcall(self._update, self, dt)
 		if not ok then
 			warn("[Questie] GorillaTagMovement update error: " .. tostring(err))
+		end
+	end)
+
+	-- The Humanoid resets CanCollide on some body parts while it simulates,
+	-- so collisions are re-applied right before every physics step.
+	self._physicsConnection = RunService.PreSimulation:Connect(function()
+		if self._character then
+			self:_enforceCollisions()
 		end
 	end)
 
@@ -453,6 +374,8 @@ function GorillaTagMovement.new(menu, options)
 	self:SetEnabled(options.Enabled == true)
 	return self
 end
+
+-- Public API ----------------------------------------------------------------
 
 function GorillaTagMovement:SetEnabled(value)
 	if self._destroyed then
@@ -464,10 +387,8 @@ function GorillaTagMovement:SetEnabled(value)
 	end
 	self._enabled = enabled
 	if not enabled then
-		self:_restoreHumanoidState()
+		self:_releaseCharacter()
 		self:_resetTracking()
-		self._humanoid = nil
-		self._root = nil
 		self:_hideLocalBalls()
 	end
 end
@@ -497,14 +418,6 @@ function GorillaTagMovement:GetBall(hand)
 	return nil
 end
 
--- Returns the optional physical torso hitbox, or nil when TorsoHitboxSize was
--- not set. Game code can connect to its Touched event for tagging/hit logic.
-function GorillaTagMovement:GetTorsoHitbox()
-	return self._torsoHitbox
-end
-
--- Returns a small snapshot for debugging or for game code that wants to react
--- to hand contact.
 function GorillaTagMovement:GetState()
 	return {
 		Enabled = self._enabled,
@@ -520,15 +433,19 @@ function GorillaTagMovement:Destroy()
 		return
 	end
 	self._destroyed = true
-	if self._connection then
-		self._connection:Disconnect()
-		self._connection = nil
+	if self._renderConnection then
+		self._renderConnection:Disconnect()
+		self._renderConnection = nil
+	end
+	if self._physicsConnection then
+		self._physicsConnection:Disconnect()
+		self._physicsConnection = nil
 	end
 	if self._playerRemovingConnection then
 		self._playerRemovingConnection:Disconnect()
 		self._playerRemovingConnection = nil
 	end
-	self:_restoreHumanoidState()
+	self:_releaseCharacter()
 	if self._folder then
 		self._folder:Destroy()
 		self._folder = nil
@@ -538,144 +455,110 @@ function GorillaTagMovement:Destroy()
 	self._remoteBalls = {}
 end
 
--- Collision ownership ------------------------------------------------------
+-- Character ownership -------------------------------------------------------
 
-function GorillaTagMovement:_removeTorsoHitbox()
-	local hitbox = self._torsoHitbox
-	local weld = self._torsoHitboxWeld
-	self._torsoHitbox = nil
-	self._torsoHitboxWeld = nil
-	if weld then
-		weld:Destroy()
-	end
-	if hitbox then
-		hitbox:Destroy()
-	end
-end
-
-function GorillaTagMovement:_createTorsoHitbox(character, root)
-	local size = self._torsoHitboxSize
-	if not size or not character or not root then
+function GorillaTagMovement:_trackPart(instance)
+	if not instance:IsA("BasePart") or self._savedCollisions[instance] ~= nil then
 		return
 	end
-
-	-- The character can respawn while movement is still enabled.
-	if self._torsoHitbox then
-		if self._torsoHitbox.Parent ~= character then
-			self:_removeTorsoHitbox()
-		end
+	self._savedCollisions[instance] = instance.CanCollide
+	if instance.Name == "Head" and instance.Parent == self._character then
+		self._head = instance
 	end
-
-	if not self._torsoHitbox then
-		local hitbox = Instance.new("Part")
-		hitbox.Name = "QuestieTorsoHitbox"
-		hitbox.Shape = Enum.PartType.Block
-		hitbox.Size = size
-		hitbox.CFrame = root.CFrame
-		hitbox.Anchored = false
-		hitbox.CanCollide = true
-		hitbox.CanQuery = false
-		hitbox.CanTouch = true
-		hitbox.CastShadow = false
-		hitbox.Massless = true
-		hitbox.Locked = true
-		hitbox.Transparency = 1
-		hitbox.TopSurface = Enum.SurfaceType.Smooth
-		hitbox.BottomSurface = Enum.SurfaceType.Smooth
-		hitbox.LeftSurface = Enum.SurfaceType.Smooth
-		hitbox.RightSurface = Enum.SurfaceType.Smooth
-		hitbox.FrontSurface = Enum.SurfaceType.Smooth
-		hitbox.BackSurface = Enum.SurfaceType.Smooth
-		hitbox.Parent = character
-
-		local weld = Instance.new("WeldConstraint")
-		weld.Name = "QuestieTorsoHitboxWeld"
-		weld.Part0 = hitbox
-		weld.Part1 = root
-		weld.Parent = hitbox
-
-		self._torsoHitbox = hitbox
-		self._torsoHitboxWeld = weld
-	end
-
-	self._torsoHitbox.Size = size
-	self._torsoHitbox.CFrame = root.CFrame
 end
 
-function GorillaTagMovement:_restoreBodyCollisions()
-	for part, canCollide in pairs(self._savedBodyCollisions) do
-		if part.Parent and part.CanCollide ~= canCollide then
-			part.CanCollide = canCollide
+function GorillaTagMovement:_enforceCollisions()
+	local head = self._head
+	for part in pairs(self._savedCollisions) do
+		local wanted = part == head
+		if part.CanCollide ~= wanted then
+			part.CanCollide = wanted
 		end
 	end
-	self._savedBodyCollisions = {}
-	self._bodyCollisionCharacter = nil
 end
 
-function GorillaTagMovement:_disableBodyCollisions(character, root)
-	if not character then
-		-- The real update path always has a character. Keep the behaviour
-		-- sensible for callers that only pass a root part.
-		if self._disableRootCollision and root then
-			root.CanCollide = false
+-- Takes over a character: PlatformStand, Head-only collisions, and the
+-- low-gravity force. Called once per character, not every frame.
+function GorillaTagMovement:_claimCharacter(character, humanoid, root)
+	self:_releaseCharacter()
+
+	self._character = character
+	self._humanoid = humanoid
+	self._root = root
+	self._savedHumanoidState = {
+		WalkSpeed = humanoid.WalkSpeed,
+		JumpPower = humanoid.JumpPower,
+		JumpHeight = humanoid.JumpHeight,
+		AutoRotate = humanoid.AutoRotate,
+		PlatformStand = humanoid.PlatformStand,
+	}
+
+	local head = character:FindFirstChild("Head")
+	self._head = (head and head:IsA("BasePart")) and head or nil
+	for _, descendant in ipairs(character:GetDescendants()) do
+		self:_trackPart(descendant)
+	end
+	table.insert(self._characterConnections, character.DescendantAdded:Connect(function(descendant)
+		self:_trackPart(descendant)
+		if descendant:IsA("BasePart") then
+			self:_enforceCollisions()
 		end
+	end))
+	table.insert(self._characterConnections, character.DescendantRemoving:Connect(function(descendant)
+		self._savedCollisions[descendant] = nil
+		if descendant == self._head then
+			self._head = nil
+		end
+	end))
+
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "QuestieGravityAttachment"
+	attachment.Parent = root
+
+	local force = Instance.new("VectorForce")
+	force.Name = "QuestieGravityForce"
+	force.Attachment0 = attachment
+	force.RelativeTo = Enum.ActuatorRelativeTo.World
+	force.ApplyAtCenterOfMass = true
+	force.Force = Vector3.zero
+	force.Parent = root
+
+	self._gravityAttachment = attachment
+	self._gravityForce = force
+
+	self:_resetTracking()
+	self:_applyHumanoidOverrides()
+	self:_enforceCollisions()
+end
+
+function GorillaTagMovement:_applyHumanoidOverrides()
+	local humanoid = self._humanoid
+	if not humanoid then
 		return
 	end
-
-	if self._bodyCollisionCharacter ~= character then
-		self:_restoreBodyCollisions()
-		self._bodyCollisionCharacter = character
+	if humanoid.WalkSpeed ~= 0 then
+		humanoid.WalkSpeed = 0
 	end
-
-	for _, part in ipairs(character:GetDescendants()) do
-		if part:IsA("BasePart") and part ~= self._torsoHitbox then
-			if self._savedBodyCollisions[part] == nil then
-				self._savedBodyCollisions[part] = part.CanCollide
-			end
-			if part.CanCollide then
-				part.CanCollide = false
-			end
-		end
+	if humanoid.JumpPower ~= 0 then
+		humanoid.JumpPower = 0
 	end
-
-	-- DisableRootCollision=false is retained as an opt-out for games that
-	-- deliberately want the root to keep colliding. The default is off.
-	if not self._disableRootCollision and root then
-		local saved = self._savedBodyCollisions[root]
-		if saved then
-			root.CanCollide = true
-		end
+	if humanoid.JumpHeight ~= 0 then
+		humanoid.JumpHeight = 0
+	end
+	if humanoid.AutoRotate then
+		humanoid.AutoRotate = false
+	end
+	if not humanoid.PlatformStand then
+		humanoid.PlatformStand = true
 	end
 end
 
--- Cancels part of Roblox gravity with an upward force. While a hand is braced
--- all of it is cancelled, so the body does not sag between frames.
-function GorillaTagMovement:_updateGravity(root)
-	local force = self._gravityForce
-	if not force or force.Parent ~= root then
-		self:_removeGravityForce()
-
-		local attachment = Instance.new("Attachment")
-		attachment.Name = "QuestieGravityAttachment"
-		attachment.Parent = root
-
-		force = Instance.new("VectorForce")
-		force.Name = "QuestieGravityForce"
-		force.Attachment0 = attachment
-		force.RelativeTo = Enum.ActuatorRelativeTo.World
-		force.ApplyAtCenterOfMass = true
-		force.Parent = root
-
-		self._gravityAttachment = attachment
-		self._gravityForce = force
+function GorillaTagMovement:_releaseCharacter()
+	for _, connection in ipairs(self._characterConnections) do
+		connection:Disconnect()
 	end
+	self._characterConnections = {}
 
-	local touching = self._leftTouching or self._rightTouching
-	local gravity = touching and 0 or self._bodyGravity
-	force.Force = Vector3.new(0, root.AssemblyMass * (Workspace.Gravity - gravity), 0)
-end
-
-function GorillaTagMovement:_removeGravityForce()
 	if self._gravityForce then
 		self._gravityForce:Destroy()
 		self._gravityForce = nil
@@ -684,17 +567,26 @@ function GorillaTagMovement:_removeGravityForce()
 		self._gravityAttachment:Destroy()
 		self._gravityAttachment = nil
 	end
-end
 
-function GorillaTagMovement:_restoreHumanoidState()
-	self:_removeGravityForce()
-	self:_removeTorsoHitbox()
-	self:_restoreBodyCollisions()
+	for part, canCollide in pairs(self._savedCollisions) do
+		if part.Parent and part.CanCollide ~= canCollide then
+			part.CanCollide = canCollide
+		end
+	end
+	self._savedCollisions = {}
 
-	local humanoid = self._suppressedHumanoid
+	local humanoid = self._humanoid
+	local root = self._root
 	local saved = self._savedHumanoidState
-	self._suppressedHumanoid = nil
-	self._savedHumanoidState = nil
+
+	-- Stand the body back up around the camera pivot, so the camera does not
+	-- jump and the character is not left tilted.
+	if root and root.Parent and not root.Anchored then
+		local pivot = root.CFrame:PointToWorldSpace(self._pivotOffset)
+		root.CFrame = CFrame.new(pivot) * yawOnly(root.CFrame) * CFrame.new(-self._pivotOffset)
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+
 	if humanoid and humanoid.Parent and saved then
 		humanoid.WalkSpeed = saved.WalkSpeed
 		humanoid.JumpPower = saved.JumpPower
@@ -702,41 +594,34 @@ function GorillaTagMovement:_restoreHumanoidState()
 		humanoid.AutoRotate = saved.AutoRotate
 		humanoid.PlatformStand = saved.PlatformStand
 	end
+
+	self._character = nil
+	self._humanoid = nil
+	self._root = nil
+	self._head = nil
+	self._savedHumanoidState = nil
 end
 
-function GorillaTagMovement:_suppressHumanoid(humanoid, root, character)
-	if self._suppressedHumanoid ~= humanoid then
-		self:_restoreHumanoidState()
-		self._suppressedHumanoid = humanoid
-		self._savedHumanoidState = {
-			WalkSpeed = humanoid.WalkSpeed,
-			JumpPower = humanoid.JumpPower,
-			JumpHeight = humanoid.JumpHeight,
-			AutoRotate = humanoid.AutoRotate,
-			PlatformStand = humanoid.PlatformStand,
-		}
+-- Cancels part of Roblox gravity with an upward force. While a hand is braced
+-- all of it is cancelled, so the body does not sag between frames.
+function GorillaTagMovement:_updateGravity(root)
+	local force = self._gravityForce
+	if not force then
+		return
 	end
-	humanoid.WalkSpeed = 0
-	humanoid.JumpPower = 0
-	humanoid.JumpHeight = 0
-	humanoid.AutoRotate = false
-	humanoid.PlatformStand = true
-
-	-- Player.cs moves a Rigidbody with its own capsule. Roblox characters have
-	-- several collidable body parts, so they are all removed from the world
-	-- while this module owns the root. Hand and head sphere casts below are
-	-- the only movement collisions. An optional torso hitbox adds body
-	-- collision back when a game wants it.
-	self:_createTorsoHitbox(character, root)
-	self:_disableBodyCollisions(character, root)
+	local touching = self._leftTouching or self._rightTouching
+	local gravity = touching and 0 or self._bodyGravity
+	force.Force = Vector3.new(0, root.AssemblyMass * (Workspace.Gravity - gravity), 0)
 end
+
+-- Tracking state ------------------------------------------------------------
 
 function GorillaTagMovement:_resetTracking()
 	self._hasTracking = false
 	self._lastHead = nil
 	self._lastLeft = nil
 	self._lastRight = nil
-	self._lastRootPosition = nil
+	self._lastPivot = nil
 	self._leftTouching = false
 	self._rightTouching = false
 	self._wasLeftTouching = false
@@ -749,15 +634,19 @@ function GorillaTagMovement:_resetTracking()
 	self._lastLaunchSpeed = 0
 end
 
-function GorillaTagMovement:_resetVelocityHistory(rootPosition)
+function GorillaTagMovement:_resetVelocityHistory(pivot)
 	self._velocityHistory = table.create(self._velocityHistorySize, Vector3.zero)
 	self._velocityIndex = 1
 	self._averageVelocity = Vector3.zero
 	self._pendingLaunch = nil
-	self._lastRootPosition = rootPosition
+	self._lastPivot = pivot
 end
 
--- Hand visuals ------------------------------------------------------------
+function GorillaTagMovement:_pivot(root)
+	return root.CFrame:PointToWorldSpace(self._pivotOffset)
+end
+
+-- Hand visuals --------------------------------------------------------------
 
 function GorillaTagMovement:_hideLocalBalls()
 	for _, hand in ipairs(HANDS) do
@@ -829,8 +718,8 @@ function GorillaTagMovement:_warnRemoteHandsUnavailable()
 	end
 end
 
--- Draw each remote player's replicated hand parts. These are normal local
--- parts owned by this client; they are not sent back to the server.
+-- Draw each remote player's replicated hand parts. These are local parts
+-- owned by this client; they are not sent back to the server.
 function GorillaTagMovement:_updateRemoteBalls()
 	if not self._showRemoteHands or not remoteHandTrackingAvailable() then
 		if self._showRemoteHands and VRService.VREnabled then
@@ -852,8 +741,7 @@ function GorillaTagMovement:_updateRemoteBalls()
 			local alive = character ~= nil and character.Parent ~= nil
 				and (not humanoid or humanoid.Health > 0)
 
-			local leftPosition = nil
-			local rightPosition = nil
+			local leftPosition, rightPosition
 			if alive then
 				leftPosition = getReplicatedHandPosition(character, "Left")
 				rightPosition = getReplicatedHandPosition(character, "Right")
@@ -862,19 +750,15 @@ function GorillaTagMovement:_updateRemoteBalls()
 			local entry = self._remoteBalls[player]
 			if leftPosition or rightPosition then
 				entry = entry or self:_createRemoteBalls(player)
-
-				if leftPosition and isFiniteVector3(leftPosition) then
-					entry.Left.CFrame = CFrame.new(leftPosition)
-					entry.Left.Transparency = 0
-				else
-					entry.Left.Transparency = 1
-				end
-
-				if rightPosition and isFiniteVector3(rightPosition) then
-					entry.Right.CFrame = CFrame.new(rightPosition)
-					entry.Right.Transparency = 0
-				else
-					entry.Right.Transparency = 1
+				local positions = { Left = leftPosition, Right = rightPosition }
+				for _, hand in ipairs(HANDS) do
+					local position = positions[hand]
+					if position and isFiniteVector3(position) then
+						entry[hand].CFrame = CFrame.new(position)
+						entry[hand].Transparency = 0
+					else
+						entry[hand].Transparency = 1
+					end
 				end
 			elseif entry then
 				entry.Left.Transparency = 1
@@ -890,27 +774,25 @@ function GorillaTagMovement:_updateRemoteBalls()
 	end
 end
 
--- Collision sweeps --------------------------------------------------------
+-- Collision sweeps ----------------------------------------------------------
 
 -- A single sphere sweep. Roblox reports the surface point, so the sphere
 -- centre at contact is position + normal * radius.
 --
--- Unity's SphereCast takes a direction that is normalised internally plus a
--- separate maximum distance. Roblox takes a vector whose length is the sweep
--- distance, so the missing shell of the smaller precision sphere is added to
--- the vector here. Without it, a sphere that starts just outside a surface can
--- sweep straight past it.
+-- Unity's SphereCast takes a normalised direction plus a separate distance.
+-- Roblox takes a vector whose length is the sweep distance, so the missing
+-- shell of the smaller precision sphere is added to the vector here. Without
+-- it, a sphere that starts just outside a surface can sweep straight past it.
 function GorillaTagMovement:_collisionsSphereCast(startPosition, sphereRadius, movement, precision)
 	if movement.Magnitude < 1e-7 then
 		return false, nil, nil
 	end
 
 	local slack = sphereRadius * (1 - precision)
-	local initialSweep = movement.Unit * (movement.Magnitude + slack)
 	local hit = Workspace:Spherecast(
 		startPosition,
 		sphereRadius * precision,
-		initialSweep,
+		movement.Unit * (movement.Magnitude + slack),
 		self._rayParams
 	)
 	if hit then
@@ -970,31 +852,19 @@ function GorillaTagMovement:_iterativeCollisionSphereCast(startPosition, sphereR
 		return false, nil, nil
 	end
 
-	local didHit, endPosition, hit = self:_collisionsSphereCast(
-		startPosition,
-		sphereRadius * precision,
-		movement,
-		precision
-	)
+	local didHit, firstPosition, hit =
+		self:_collisionsSphereCast(startPosition, sphereRadius * precision, movement, precision)
 
 	if didHit then
-		local firstPosition = endPosition
 		local slipPercentage = readSlipAttribute(hit.Instance)
 		if slipPercentage == nil then
 			slipPercentage = singleHand and self._singleHandSlideFactor or self._slideFactor
 		end
 
-		local projected = projectOnPlane(
-			startPosition + movement - firstPosition,
-			hit.Normal
-		) * slipPercentage
+		local projected = projectOnPlane(startPosition + movement - firstPosition, hit.Normal) * slipPercentage
 
-		local secondDidHit, secondPosition, secondResult = self:_collisionsSphereCast(
-			firstPosition,
-			sphereRadius,
-			projected,
-			precision * precision
-		)
+		local secondDidHit, secondPosition, secondResult =
+			self:_collisionsSphereCast(firstPosition, sphereRadius, projected, precision * precision)
 		if secondDidHit then
 			return true, secondPosition, secondResult
 		end
@@ -1015,11 +885,10 @@ function GorillaTagMovement:_iterativeCollisionSphereCast(startPosition, sphereR
 
 	-- The first sweep can fail when the sphere starts already touching a
 	-- surface. Retry with a smaller sphere and a slightly longer sweep.
-	local retryMovement = movement.Unit * (movement.Magnitude + sphereRadius * precision * 0.34)
 	local retryDidHit, _, retryResult = self:_collisionsSphereCast(
 		startPosition,
 		sphereRadius * precision * 0.66,
-		retryMovement,
+		movement.Unit * (movement.Magnitude + sphereRadius * precision * 0.34),
 		precision * 0.66
 	)
 	if retryDidHit then
@@ -1029,7 +898,7 @@ function GorillaTagMovement:_iterativeCollisionSphereCast(startPosition, sphereR
 	return false, nil, nil
 end
 
--- Position helpers --------------------------------------------------------
+-- Position helpers ----------------------------------------------------------
 
 function GorillaTagMovement:_trackedPositions(snapshot)
 	local head = snapshot.Head
@@ -1056,35 +925,26 @@ function GorillaTagMovement:_castHandInitial(handPosition, follower, wasTouching
 	local gravityStep = Vector3.new(0, -2 * self._handGravity * dt * dt, 0)
 	local movement = handPosition - follower + gravityStep
 	if movement.Magnitude < 1e-7 then
-		return false, Vector3.zero, follower
+		return false, Vector3.zero
 	end
 
-	local didHit, finalPosition = self:_iterativeCollisionSphereCast(
-		follower,
-		self._handRadius,
-		movement,
-		self._precision,
-		true
-	)
+	local didHit, finalPosition =
+		self:_iterativeCollisionSphereCast(follower, self._handRadius, movement, self._precision, true)
 	if not didHit then
-		return false, Vector3.zero, follower
+		return false, Vector3.zero
 	end
 
-	local firstIteration
 	if wasTouching then
-		firstIteration = follower - handPosition
-	else
-		firstIteration = finalPosition - handPosition
+		return true, follower - handPosition
 	end
-	return true, firstIteration, finalPosition
+	return true, finalPosition - handPosition
 end
 
 function GorillaTagMovement:_updateHandFollower(handPosition, follower, singleHand)
-	local movement = handPosition - follower
 	local didHit, finalPosition = self:_iterativeCollisionSphereCast(
 		follower,
 		self._handRadius,
-		movement,
+		handPosition - follower,
 		self._precision,
 		singleHand
 	)
@@ -1100,12 +960,7 @@ function GorillaTagMovement:_shouldUnstick(handPosition, follower, headPosition)
 	end
 
 	local direction = handPosition - headPosition
-	local distance = direction.Magnitude
-	if distance < 1e-4 then
-		return true
-	end
-
-	local maxDistance = distance - self._handRadius
+	local maxDistance = direction.Magnitude - self._handRadius
 	if maxDistance < 1e-4 then
 		return true
 	end
@@ -1119,25 +974,29 @@ function GorillaTagMovement:_shouldUnstick(handPosition, follower, headPosition)
 	return hit == nil
 end
 
+-- Moves the body by `movement` and turns it to the headset orientation. The
+-- rotation is applied around the camera pivot (the neck), so the camera and
+-- the Head collider stay put while the body swings around them.
 function GorillaTagMovement:_moveRoot(root, movement, headCFrame)
-	if self._orientBody then
-		local yaw = flatHeadYaw(headCFrame)
-		if yaw then
-			root.CFrame = CFrame.new(root.Position + movement) * CFrame.Angles(0, yaw, 0)
-			return
-		end
+	local offset = self._pivotOffset
+	local pivot = root.CFrame:PointToWorldSpace(offset) + movement
+
+	local rotation = root.CFrame.Rotation
+	if self._orientBody and isValidRotation(headCFrame) then
+		rotation = headCFrame.Rotation
 	end
-	root.CFrame = root.CFrame + movement
+
+	root.CFrame = CFrame.new(pivot) * rotation * CFrame.new(-offset)
+	-- The original Rigidbody has every rotation axis frozen. The root is
+	-- placed explicitly every frame, so physics must not spin it.
+	root.AssemblyAngularVelocity = Vector3.zero
 end
 
--- With every body part collisionless, nothing would stop gravity from pulling
--- the character through the floor. This probe keeps the root at the same
--- height the Humanoid would normally stand at, but only for walkable surfaces
--- (it never catches on walls). Games that add a torso hitbox still get this
--- probe, so the hitbox is free to sit at torso height.
+-- With only the Head colliding, nothing holds the body up off the floor. This
+-- probe keeps the camera pivot at normal standing height above walkable
+-- surfaces. It works in world space from the pivot, so it is unaffected by
+-- how far the body is tilted.
 function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
-	-- A downward head clamp against a ceiling is authoritative for this frame.
-	-- The floor probe must not push the root back up and undo it.
 	if not self._groundSupport or dt <= 0 or self._headBlockedAbove then
 		return
 	end
@@ -1147,108 +1006,105 @@ function GorillaTagMovement:_applyGroundSupport(humanoid, root, dt)
 		return
 	end
 
-	local hipHeight = tonumber(humanoid.HipHeight) or 0
-	local supportHeight = root.Size.Y * 0.5 + math.max(0, hipHeight)
-	-- R6 HipHeight does not include the legs.
+	local hipHeight = math.max(0, tonumber(humanoid.HipHeight) or 0)
+	local legHeight = hipHeight
 	if humanoid.RigType == Enum.HumanoidRigType.R6 then
+		-- R6 HipHeight does not include the legs.
 		local leg = humanoid.Parent and humanoid.Parent:FindFirstChild("Left Leg")
-		supportHeight = root.Size.Y * 0.5 + (leg and leg.Size.Y or 2) + hipHeight
+		legHeight = (leg and leg:IsA("BasePart") and leg.Size.Y or 2) + hipHeight
 	end
-	local nextY = root.Position.Y + velocity.Y * dt
-	local drop = math.max(0, root.Position.Y - nextY)
-	local reach = supportHeight + drop + 0.5
-	if reach <= 0 then
-		return
-	end
+	local standHeight = legHeight + root.Size.Y * 0.5 + self._pivotOffset.Y
 
-	local hit = Workspace:Raycast(
-		root.Position,
-		Vector3.new(0, -reach, 0),
-		self._rayParams
-	)
+	local pivot = self:_pivot(root)
+	local nextY = pivot.Y + velocity.Y * dt
+	local reach = standHeight + math.max(0, pivot.Y - nextY) + 0.5
+
+	local hit = Workspace:Raycast(pivot, Vector3.new(0, -reach, 0), self._rayParams)
 	if not hit or hit.Normal.Y < 0.5 then
 		return
 	end
 
-	local targetY = hit.Position.Y + supportHeight
+	local targetY = hit.Position.Y + standHeight
 	if nextY > targetY then
 		return
 	end
 
 	-- A braced hand owns the body. The probe may still lift it out of the
-	-- floor, but must never pull it back down, or slow pushes get undone.
-	local touching = self._leftTouching or self._rightTouching
-	local offset = targetY - root.Position.Y
-	if touching and offset <= 0 then
+	-- floor, but never pulls it down, or slow pushes get undone.
+	local offset = targetY - pivot.Y
+	if (self._leftTouching or self._rightTouching) and offset <= 0 then
 		return
 	end
 
 	if math.abs(offset) > 1e-4 then
-		root.CFrame = root.CFrame + Vector3.new(0, offset, 0)
-		-- The support correction is not body movement. Keep it out of the
-		-- launch history measured by _storeVelocities next frame.
-		if self._lastRootPosition then
-			self._lastRootPosition = root.Position
+		root.CFrame += Vector3.new(0, offset, 0)
+		-- The support correction is not body movement; keep it out of the
+		-- launch history and the head follower.
+		if self._lastPivot then
+			self._lastPivot = self:_pivot(root)
+		end
+		if self._lastHead then
+			self._lastHead += Vector3.new(0, offset, 0)
 		end
 	end
-	-- The body has no collisions, so it needs its own floor friction to stop
-	-- sliding after a jump.
+
+	-- The body has no floor contact of its own, so apply friction here to
+	-- stop it sliding after a landing.
 	local keep = math.exp(-self._groundFriction * dt)
-	root.AssemblyLinearVelocity =
-		Vector3.new(velocity.X * keep, math.max(0, velocity.Y), velocity.Z * keep)
+	root.AssemblyLinearVelocity = Vector3.new(velocity.X * keep, 0, velocity.Z * keep)
 end
 
 function GorillaTagMovement:_storeVelocities(root, dt)
-	if not self._lastRootPosition then
-		self._lastRootPosition = root.Position
+	local pivot = self:_pivot(root)
+	if not self._lastPivot then
+		self._lastPivot = pivot
 		return
 	end
 
-	local currentVelocity = (root.Position - self._lastRootPosition) / dt
+	local currentVelocity = (pivot - self._lastPivot) / dt
 	local oldestVelocity = self._velocityHistory[self._velocityIndex]
 	self._averageVelocity += (currentVelocity - oldestVelocity) / self._velocityHistorySize
 	self._velocityHistory[self._velocityIndex] = currentVelocity
 	self._velocityIndex = (self._velocityIndex % self._velocityHistorySize) + 1
-	self._lastRootPosition = root.Position
+	self._lastPivot = pivot
 end
 
--- Frame update ------------------------------------------------------------
+-- Frame update --------------------------------------------------------------
+
+function GorillaTagMovement:_beginTracking(headPosition, leftPosition, rightPosition, root)
+	self._lastHead = headPosition
+	self._lastLeft = leftPosition
+	self._lastRight = rightPosition
+	self._lastPivot = self:_pivot(root)
+	self._hasTracking = true
+end
 
 function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, headCFrame, root, dt)
 	-- First frame after enabling or respawning: remember where everything is,
-	-- but do not move the body from stale deltas.
+	-- but do not move the body from stale deltas. Still orient it.
 	if not self._hasTracking then
-		self._lastHead = headPosition
-		self._lastLeft = leftPosition
-		self._lastRight = rightPosition
-		self._lastRootPosition = root.Position
-		self._hasTracking = true
+		self:_moveRoot(root, Vector3.zero, headCFrame)
+		self:_beginTracking(headPosition, leftPosition, rightPosition, root)
 		return
 	end
 
 	-- A teleport or respawn would otherwise become a huge hand sweep.
 	if (headPosition - self._lastHead).Magnitude > self._maxTeleportDistance then
 		self:_resetTracking()
-		self._lastHead = headPosition
-		self._lastLeft = leftPosition
-		self._lastRight = rightPosition
-		self._lastRootPosition = root.Position
-		self._hasTracking = true
+		self:_moveRoot(root, Vector3.zero, headCFrame)
+		self:_beginTracking(headPosition, leftPosition, rightPosition, root)
 		return
 	end
 
-	if (root.Position - self._lastRootPosition).Magnitude > self._maxTeleportDistance * 2 then
-		self:_resetVelocityHistory(root.Position)
+	local pivotNow = self:_pivot(root)
+	if (pivotNow - self._lastPivot).Magnitude > self._maxTeleportDistance * 2 then
+		self:_resetVelocityHistory(pivotNow)
 	end
 
 	local leftTracked = leftPosition ~= nil
 	local rightTracked = rightPosition ~= nil
 
-	if leftTracked and not self._lastLeft then
-		self._lastLeft = leftPosition
-		leftTracked = false
-	elseif leftTracked and (leftPosition - self._lastLeft).Magnitude > self._maxHandTravel then
-		self._lastLeft = leftPosition
+	if leftTracked and (not self._lastLeft or (leftPosition - self._lastLeft).Magnitude > self._maxHandTravel) then
 		leftTracked = false
 	end
 	if not leftTracked then
@@ -1256,11 +1112,7 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 		self._wasLeftTouching = false
 	end
 
-	if rightTracked and not self._lastRight then
-		self._lastRight = rightPosition
-		rightTracked = false
-	elseif rightTracked and (rightPosition - self._lastRight).Magnitude > self._maxHandTravel then
-		self._lastRight = rightPosition
+	if rightTracked and (not self._lastRight or (rightPosition - self._lastRight).Magnitude > self._maxHandTravel) then
 		rightTracked = false
 	end
 	if not rightTracked then
@@ -1268,30 +1120,18 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 		self._wasRightTouching = false
 	end
 
-	local leftColliding = false
-	local leftFirst = Vector3.zero
+	local leftColliding, leftFirst = false, Vector3.zero
 	if leftTracked then
-		leftColliding, leftFirst = self:_castHandInitial(
-			leftPosition,
-			self._lastLeft,
-			self._wasLeftTouching,
-			dt
-		)
+		leftColliding, leftFirst = self:_castHandInitial(leftPosition, self._lastLeft, self._wasLeftTouching, dt)
 	end
 
-	local rightColliding = false
-	local rightFirst = Vector3.zero
+	local rightColliding, rightFirst = false, Vector3.zero
 	if rightTracked then
-		rightColliding, rightFirst = self:_castHandInitial(
-			rightPosition,
-			self._lastRight,
-			self._wasRightTouching,
-			dt
-		)
+		rightColliding, rightFirst = self:_castHandInitial(rightPosition, self._lastRight, self._wasRightTouching, dt)
 	end
 
 	-- Two touching hands share the movement; a single hand moves the body by
-	-- its full delta. This is the grab/brace behavior from Player.cs.
+	-- its full delta.
 	local bodyMovement
 	if (leftColliding or self._wasLeftTouching) and (rightColliding or self._wasRightTouching) then
 		bodyMovement = (leftFirst + rightFirst) * 0.5
@@ -1299,13 +1139,10 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 		bodyMovement = leftFirst + rightFirst
 	end
 
-	-- Keep the head out of geometry. The cast starts at the previous safe head
-	-- position and includes both the physical head delta and the hand-driven
-	-- body delta. When it hits, the root is moved so the rendered head lands
-	-- at the clamped point: headFinal - headPosition, not headFinal minus the
-	-- previous head. The latter would subtract the player's physical lean and
-	-- push the body further into the wall instead of holding the camera at the
-	-- surface.
+	-- Keep the camera out of geometry. The cast starts at the previous safe
+	-- head position and includes both the physical head delta and the
+	-- hand-driven body delta. On a hit, the body is moved so the tracked head
+	-- lands at the clamped point.
 	self._headBlockedAbove = false
 	local headMovement = headPosition - self._lastHead + bodyMovement
 	local headHit, headFinal, headResult = self:_iterativeCollisionSphereCast(
@@ -1327,95 +1164,53 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 				self._rayParams
 			)
 			if ray then
-				-- Keep the head exactly where it was, like Player.cs.
 				bodyMovement = self._lastHead - headPosition
 				headResult = ray
 			end
 		end
 
-		-- If the clamp came from a ceiling, skip the floor probe for this
-		-- frame. Otherwise ground support can lift the root back up and undo
-		-- the head clamp, making the camera jitter against low ceilings.
 		if headResult and headResult.Normal.Y < -0.5 then
 			self._headBlockedAbove = true
 		end
 	end
 
-	if bodyMovement.Magnitude > 1e-7 then
-		self:_moveRoot(root, bodyMovement, headCFrame)
-	else
-		-- Still keep the body upright and facing the head while airborne.
-		self:_moveRoot(root, Vector3.zero, headCFrame)
-	end
+	self:_moveRoot(root, bodyMovement, headCFrame)
 
-	-- The original Rigidbody has all rotation axes frozen. Clearing angular
-	-- velocity after the yaw correction reproduces that and stops the avatar
-	-- from tumbling when a hand glances off a surface.
-	root.AssemblyAngularVelocity = Vector3.zero
-
-	-- The VR tracking space moves with the character. Once the root has moved,
-	-- the head and hands have moved by the same offset in world space. The
-	-- original C# gets this for free because the XR rig is a child of the
-	-- moved transform; Roblox snapshots are world-space, so apply the offset
-	-- explicitly before storing the next follower positions.
+	-- The VR tracking space moves with the character, so the head and hands
+	-- have moved by the same offset in world space. Apply it before storing
+	-- the next follower positions.
 	local movedHead = headPosition + bodyMovement
 	local movedLeft = leftPosition and (leftPosition + bodyMovement)
 	local movedRight = rightPosition and (rightPosition + bodyMovement)
 	self._lastHead = movedHead
 
-	-- A hand that was skipped this frame (first sample or tracking jump) still
-	-- moves with the character, so keep its follower in sync with the offset.
-	if not leftTracked and movedLeft then
+	if not leftTracked then
 		self._lastLeft = movedLeft
 	end
-	if not rightTracked and movedRight then
+	if not rightTracked then
 		self._lastRight = movedRight
 	end
 
 	-- Final follower positions use the actual hand movement, without the
 	-- gravity step. This is the position that "sticks" until release.
-	--
-	-- Player.cs evaluates the single-hand slip flag separately for each hand,
-	-- so the right hand already sees a left collision found by its final cast.
 	if leftTracked then
-		local bothTouching = (leftColliding or self._wasLeftTouching)
-			and (rightColliding or self._wasRightTouching)
-		local hit, follower = self:_updateHandFollower(
-			movedLeft,
-			self._lastLeft,
-			not bothTouching
-		)
-		if hit then
-			self._lastLeft = follower
-			leftColliding = true
-		else
-			self._lastLeft = movedLeft
-		end
+		local bothTouching = (leftColliding or self._wasLeftTouching) and (rightColliding or self._wasRightTouching)
+		local hit, follower = self:_updateHandFollower(movedLeft, self._lastLeft, not bothTouching)
+		self._lastLeft = follower
+		leftColliding = hit
 	end
 
 	if rightTracked then
-		local bothTouching = (leftColliding or self._wasLeftTouching)
-			and (rightColliding or self._wasRightTouching)
-		local hit, follower = self:_updateHandFollower(
-			movedRight,
-			self._lastRight,
-			not bothTouching
-		)
-		if hit then
-			self._lastRight = follower
-			rightColliding = true
-		else
-			self._lastRight = movedRight
-		end
+		local bothTouching = (leftColliding or self._wasLeftTouching) and (rightColliding or self._wasRightTouching)
+		local hit, follower = self:_updateHandFollower(movedRight, self._lastRight, not bothTouching)
+		self._lastRight = follower
+		rightColliding = hit
 	end
 
 	self:_storeVelocities(root, dt)
 
-	-- Player.cs zeroes the rigidbody velocity whenever a hand cast hits. The
-	-- port only did that around the initial casts, so a contact first found by
-	-- the final follower casts could leave gravity running all frame. Compute
-	-- the swing velocity from the gripping frame first, then hold the body
-	-- still for the final contact state.
+	-- Compute the launch from the gripping frames, then hold the body still
+	-- for the final contact state.
 	local contactBeforeUnstick = leftColliding or rightColliding
 	local wasTouching = self._wasLeftTouching or self._wasRightTouching
 	if contactBeforeUnstick then
@@ -1430,30 +1225,22 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 				self._lastLaunchSpeed = magnitude * self._jumpMultiplier
 			end
 		else
-			-- The original leaves velocity at zero when the measured swing is
-			-- under the limit; do not keep an older, larger swing around.
 			self._pendingLaunch = nil
 		end
 	end
 
-	-- If a hand is dragged too far from its stuck point, release it when the
-	-- arm has a clear path back to the head.
-	if leftColliding and leftTracked and self:_shouldUnstick(movedLeft, self._lastLeft, movedHead) then
+	-- A hand dragged too far from its stuck point is released when the arm
+	-- has a clear path back to the head.
+	if leftColliding and self:_shouldUnstick(movedLeft, self._lastLeft, movedHead) then
 		self._lastLeft = movedLeft
 		leftColliding = false
 	end
-	if rightColliding and rightTracked and self:_shouldUnstick(movedRight, self._lastRight, movedHead) then
+	if rightColliding and self:_shouldUnstick(movedRight, self._lastRight, movedHead) then
 		self._lastRight = movedRight
 		rightColliding = false
 	end
 
 	local touching = leftColliding or rightColliding
-
-	-- A touching hand owns the body velocity: zero it after the final contact
-	-- check, not just around the initial casts. The swing measured while
-	-- braced is applied on the first frame with no contact, which keeps the
-	-- launch but removes the constant downward pull of gravity and average
-	-- velocity while the hand is stuck to a surface.
 	if touching then
 		root.AssemblyLinearVelocity = Vector3.zero
 	elseif contactBeforeUnstick or wasTouching then
@@ -1481,13 +1268,22 @@ function GorillaTagMovement:_step(headPosition, leftPosition, rightPosition, hea
 	end
 end
 
+function GorillaTagMovement:_deactivate()
+	if self._character then
+		self:_releaseCharacter()
+	end
+	if self._hasTracking then
+		self:_resetTracking()
+	end
+end
+
 function GorillaTagMovement:_update(dt)
 	if self._destroyed then
 		return
 	end
 
 	-- Remote hand markers are cosmetic and do not depend on the local player
-	-- having their own Gorilla Tag movement enabled. They only appear in VR.
+	-- having movement enabled. They only appear in VR.
 	if VRService.VREnabled == true then
 		self:_updateRemoteBalls()
 	else
@@ -1495,12 +1291,7 @@ function GorillaTagMovement:_update(dt)
 	end
 
 	if not self._enabled or VRService.VREnabled ~= true then
-		self:_restoreHumanoidState()
-		if self._hasTracking then
-			self:_resetTracking()
-		end
-		self._humanoid = nil
-		self._root = nil
+		self:_deactivate()
 		self:_hideLocalBalls()
 		return
 	end
@@ -1509,21 +1300,13 @@ function GorillaTagMovement:_update(dt)
 	self:_updateLocalBalls(snapshot)
 
 	local character, humanoid, root = resolveCharacter(Players.LocalPlayer)
-	if not character or not humanoid or not root or root.Anchored or humanoid.Sit then
-		self:_restoreHumanoidState()
-		if self._hasTracking then
-			self:_resetTracking()
-		end
-		self._humanoid = nil
-		self._root = nil
+	if not character or root.Anchored or humanoid.Sit then
+		self:_deactivate()
 		return
 	end
 
-	if humanoid ~= self._humanoid or root ~= self._root then
-		self:_restoreHumanoidState()
-		self._humanoid = humanoid
-		self._root = root
-		self:_resetTracking()
+	if character ~= self._character or humanoid ~= self._humanoid or root ~= self._root then
+		self:_claimCharacter(character, humanoid, root)
 	end
 
 	if dt <= 0 then
@@ -1531,18 +1314,17 @@ function GorillaTagMovement:_update(dt)
 	end
 	dt = math.clamp(dt, 1 / 240, 0.1)
 
-	self:_suppressHumanoid(humanoid, root, character)
+	self:_applyHumanoidOverrides()
+	self._pivotOffset = cameraPivotOffset(humanoid, root)
 	self._rayParams.FilterDescendantsInstances = { character, self._folder }
 
 	local headPosition, leftPosition, rightPosition, headCFrame = self:_trackedPositions(snapshot)
-	if not headPosition then
+	if headPosition then
+		self:_step(headPosition, leftPosition, rightPosition, headCFrame, root, dt)
+	elseif self._hasTracking then
 		self:_resetTracking()
-		self:_updateGravity(root)
-		self:_applyGroundSupport(humanoid, root, dt)
-		return
 	end
 
-	self:_step(headPosition, leftPosition, rightPosition, headCFrame, root, dt)
 	self:_updateGravity(root)
 	self:_applyGroundSupport(humanoid, root, dt)
 end

@@ -286,9 +286,6 @@ local movement = GorillaTagMovement.new(Menu, {
 	Scale = 3,
 	BallSize = 0.3,
 	ShowRemoteHands = true,
-	-- Optional physical body collider. Numbers become cubes; Vector3 sizes
-	-- each axis. Leave it out for hand/camera-only collision.
-	-- TorsoHitboxSize = Vector3.new(2, 2, 1),
 })
 
 local Settings = Menu:AddCategory("Settings")
@@ -315,31 +312,32 @@ While enabled in VR:
   and converted into a launch (multiplied by `JumpMultiplier` and capped by
   `MaxJumpSpeed`). The launch is applied on the first frame with no contact,
   which keeps flings and momentum chains without fighting the grip.
-- Every character body part is collisionless while movement is active, so the
-  body cannot catch on walls, ledges or props. The hand sphere casts and the
-  head/camera sphere cast are the only movement collisions with the world.
-- A downward ground probe keeps the collisionless body standing on floors and
-  lets it land after a launch. It ignores vertical surfaces, and it restores
-  the body's original collisions when movement stops.
+- The character's `Head` is its only collider. Every other part, including
+  `HumanoidRootPart`, has `CanCollide = false`. The Humanoid rewrites some
+  body part collisions on its own, so this is re-applied before every physics
+  step. Original collisions are restored when movement stops.
+- The root is rotated to the full headset orientation (yaw, pitch and roll).
+  It pivots around the camera focus point at the neck, so looking around does
+  not swing the camera or sweep the Head through walls. Launch velocity is
+  measured at that pivot, so head rotation never becomes body movement. The
+  body is stood back upright when movement stops.
+- A downward ground probe keeps the body standing on floors and lets it land
+  after a launch. It ignores vertical surfaces.
 - A head sphere cast keeps the rendered camera out of geometry. When it hits,
   the root moves so the camera lands at the clamped point, so physically
   leaning into a wall stops at the wall instead of pushing the body through
   it. Ceiling clamps skip the ground probe for that frame, so it cannot lift
   the camera back into the ceiling. A hand pulled too far from its contact
   point is unstuck when the path back to the head is clear.
-- Walking, jumping and auto-rotation are disabled with `PlatformStand`, so the
-  hands are the movement method. The ground probe supplies the standing and
-  landing support the body collider would normally provide.
-- Set `TorsoHitboxSize` to create an invisible, massless torso hitbox welded
-  to the root. It is off by default; pass a number (cube side) or a `Vector3`
-  when the game wants the body to collide with walls, ceilings or props.
+- Walking, jumping and auto-rotation are disabled and the Humanoid is set to
+  `PlatformStand`, so the hands are the movement method.
 - Surfaces can set a `GorillaSlip` attribute (`0..1`) to change how much a
   braced hand slides. Two touching hands use `SlideFactor` (default `0.03`);
   a single hand uses `SingleHandSlideFactor` (default `0.001`).
 
 `GorillaTagMovement.new(menu, options?)` accepts `Enabled`, `Scale`,
-`BallSize`, `ShowRemoteHands` (default `true`), `OrientBody` (default `true`),
-`TorsoHitboxSize` (default `nil`, no body hitbox) and these tuning values:
+`BallSize`, `ShowRemoteHands` (default `true`), `OrientBody` (default `true`;
+`false` keeps the root's current rotation) and these tuning values:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -355,9 +353,7 @@ While enabled in VR:
 | `SingleHandSlideFactor` | `0.001` | Slip for one hand. |
 | `Precision` | `0.995` | Sphere-cast precision. |
 | `HandGravity` | `9.8 * Scale` | Downward tracking compensation for the hand sweep. |
-| `GroundSupport` | `true` | Keep the collisionless body on walkable floors with a downward ray probe. Set `false` for free-fall. |
-| `TorsoHitboxSize` | `nil` | Add a physical torso hitbox. A number is a cube side; a `Vector3` sets each axis. |
-| `DisableRootCollision` | `true` | Legacy opt-out; set `false` to keep the root collider. Other body parts stay off. |
+| `GroundSupport` | `true` | Keep the body on walkable floors with a downward ray probe. Set `false` to let it fall until the Head collider lands. |
 | `MaxSpeed` | `MaxJumpSpeed` | Legacy alias for `MaxJumpSpeed`. |
 
 `Scale` is the number of Roblox studs per Gorilla Tag metre. The defaults are
@@ -368,9 +364,7 @@ instead of impulses.
 
 The module also exposes `SetEnabled(boolean)`, `IsEnabled()`,
 `SetRemoteHandsEnabled(boolean)`, `AreRemoteHandsEnabled()`,
-`GetBall("Left" | "Right")`, `GetTorsoHitbox()`, `GetState()` and `Destroy()`.
-`GetTorsoHitbox()` returns the optional welded hitbox (or `nil`), so game code
-can attach its `Touched` logic. `GetState()` returns the current touching
+`GetBall("Left" | "Right")`, `GetState()` and `Destroy()`. `GetState()` returns the current touching
 flags, average velocity and last launch speed for debugging or gameplay
 reactions.
 
